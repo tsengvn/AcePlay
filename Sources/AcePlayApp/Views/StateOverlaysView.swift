@@ -343,7 +343,9 @@ struct StateOverlaysView: View {
     private var engineReadinessColor: Color {
         switch coordinator.engineState {
         case .ready:
-            return Color(red: 134 / 255, green: 239 / 255, blue: 172 / 255)
+            return coordinator.isEngineDNSDegraded
+                ? Color.orange
+                : Color(red: 134 / 255, green: 239 / 255, blue: 172 / 255)
         case .booting:
             return Color.orange
         case .rosettaMissing, .error:

@@ -241,12 +241,20 @@ struct PlayerRootView: View {
             // Top playback row
             HStack(spacing: 10) {
                 HStack(spacing: 8) {
-                    Text(coordinator.playbackSnapshot.isPaused ? "PAUSED" : "● LIVE")
+                    Text(
+                        coordinator.playbackSnapshot.isPaused
+                            ? "PAUSED"
+                            : (coordinator.isCurrentStreamLive ? "● LIVE" : "VOD")
+                    )
                         .font(.system(size: 10, weight: .bold))
                         .tracking(0.4)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(coordinator.playbackSnapshot.isPaused ? Color.gray.opacity(0.7) : Color.red.opacity(0.9))
+                        .background(
+                            coordinator.playbackSnapshot.isPaused
+                                ? Color.gray.opacity(0.7)
+                                : (coordinator.isCurrentStreamLive ? Color.red.opacity(0.9) : Color.blue.opacity(0.85))
+                        )
                         .clipShape(RoundedRectangle(cornerRadius: 4))
                         .foregroundStyle(.white)
 
@@ -308,31 +316,17 @@ struct PlayerRootView: View {
 
             Spacer(minLength: 0)
 
-            // Bottom glass HUD
+            // Bottom glass HUD (P2-8: no fake fixed-width progress bars)
             VStack(spacing: 7) {
-                // Live buffer / buffering row
-                HStack(spacing: 8) {
-                    Text(coordinator.playbackSnapshot.isBuffering ? "BUFFERING" : "TIMESHIFT")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.7))
-
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(Color.white.opacity(0.18))
-                            Capsule()
-                                .fill(Color.white.opacity(0.32))
-                                .frame(width: geo.size.width * 0.96)
-                            Capsule()
-                                .fill(Color.blue)
-                                .frame(width: geo.size.width * (coordinator.playbackSnapshot.isPaused ? 0.85 : 0.94))
-                        }
+                if coordinator.playbackSnapshot.isBuffering {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("BUFFERING…")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.78))
+                        Spacer()
                     }
-                    .frame(height: 4)
-
-                    Text("LIVE")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.82))
                 }
 
                 // Controls row
@@ -350,11 +344,13 @@ struct PlayerRootView: View {
                             coordinator.seekBack10s()
                         }
 
-                        hudActionButton(
-                            label: "● Live",
-                            isActive: !coordinator.playbackSnapshot.isPaused
-                        ) {
-                            coordinator.snapToLive()
+                        if coordinator.isCurrentStreamLive {
+                            hudActionButton(
+                                label: "● Live",
+                                isActive: !coordinator.playbackSnapshot.isPaused
+                            ) {
+                                coordinator.snapToLive()
+                            }
                         }
 
                         Button {

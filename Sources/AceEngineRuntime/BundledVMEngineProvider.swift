@@ -30,7 +30,6 @@ private final class SerialLogBuffer: @unchecked Sendable {
                 scanLineLocked(line)
             }
             pendingLine = parts.last ?? ""
-            scanLineLocked(pendingLine)
         }
         lock.unlock()
     }
@@ -287,8 +286,8 @@ private actor VMRuntimeActor {
         let vm = VZVirtualMachine(configuration: config, queue: queue)
         let stateRef = self.state
         let delegate = VMDelegateProxy(
-            onUnexpectedStop: { reason in
-                stateRef.unexpectedStopReason = reason
+            onUnexpectedStop: { [weak stateRef] reason in
+                stateRef?.unexpectedStopReason = reason
             },
             onLog: { msg in
                 serialLog.appendHostNote(msg)
@@ -299,10 +298,13 @@ private actor VMRuntimeActor {
         state.delegate = delegate
         state.socketDevice = vm.socketDevices.first as? VZVirtioSocketDevice
 
-        // 5. Start localhost-to-vsock bridge bound strictly to 127.0.0.1:0 (E5, E12, S1)
+        // 5. Start localhost-to-vsock bridge bound strictly to 127.0.0.1:0 (E5, E12, S1, P2-4)
         let vmQueue = self.queue
-        let bridge = try VsockTCPBridge(connectUpstreamHandle: {
-            try Self.connectVsockSync(
+        let bridge = try VsockTCPBridge(connectUpstreamHandle: { [weak stateRef] in
+            guard let stateRef else {
+                throw EngineProviderError.bridgeFailed("VM runtime released")
+            }
+            return try Self.connectVsockSync(
                 vmQueue: vmQueue,
                 state: stateRef,
                 guestPort: guestVsockPort
@@ -311,14 +313,27 @@ private actor VMRuntimeActor {
         state.bridge = bridge
         bridge.startAccepting()
 
+        var lastEmittedStep: String?
+        var lastEmittedDetail: String?
+        var lastEmittedTail: String?
+        func emitProgressIfChanged(step: String, detail: String, logTail: String) {
+            guard step != lastEmittedStep || detail != lastEmittedDetail || logTail != lastEmittedTail else {
+                return
+            }
+            lastEmittedStep = step
+            lastEmittedDetail = detail
+            lastEmittedTail = logTail
+            onProgress?(EngineBootProgress(step: step, detail: detail, logTail: logTail))
+        }
+
         let baseURL = URL(string: "http://127.0.0.1:\(bridge.localPort)")!
-        onProgress?(EngineBootProgress(
+        emitProgressIfChanged(
             step: "starting_vm",
             detail: "Starting Linux microVM (bridge on 127.0.0.1:\(bridge.localPort))",
             logTail: serialLog.tail()
-        ))
+        )
 
-        // 6. Boot VM on its dedicated queue
+        // 6. Boot VM on its dedicated queue (P1-2 reentrancy & cancellation safe)
         do {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 vm.start { result in
@@ -331,74 +346,117 @@ private actor VMRuntimeActor {
                 }
             }
         } catch {
-            await stopVM()
+            await teardownAttempt(vm: vm, bridge: bridge)
             throw EngineProviderError.healthCheckFailed("Failed to start VM: \(error.localizedDescription)")
         }
 
-        // 7. Health check loop up to 90 s (E12, E23): wait for serial `READY dns=` AND HTTP 200 `get_version`
-        let deadline = Date().addingTimeInterval(90.0)
-        var backoffNs: UInt64 = 150_000_000 // 150 ms
-        let maxBackoffNs: UInt64 = 500_000_000 // 500 ms
-        let probeSession = EngineHealthProbe.makeDirectEphemeralSession(timeoutSeconds: 3.0)
-        defer { probeSession.invalidateAndCancel() }
-
-        while Date() < deadline {
-            if let stopReason = state.unexpectedStopReason {
-                let tail = serialLog.tail()
-                await stopVM()
-                throw EngineProviderError.healthCheckFailed("\(stopReason)\n\(tail)")
+        do {
+            try Task.checkCancellation()
+            guard state.vm === vm else {
+                throw CancellationError()
             }
 
-            let dnsStatus = serialLog.readyDNSStatus()
-            if dnsStatus == nil {
-                onProgress?(EngineBootProgress(
-                    step: "booting_guest",
-                    detail: "Booting guest kernel, Rosetta & network...",
-                    logTail: serialLog.tail()
-                ))
-            } else {
-                onProgress?(EngineBootProgress(
-                    step: "waiting_engine",
-                    detail: "Guest ready (dns=\(dnsStatus ?? "unknown")); waiting for Ace Stream API...",
-                    logTail: serialLog.tail()
-                ))
+            // 7. Health check loop up to 90 s (E12, E23, P1-2, P2-6, P2-16)
+            let deadline = Date().addingTimeInterval(90.0)
+            var backoffNs: UInt64 = 150_000_000 // 150 ms
+            let maxBackoffNs: UInt64 = 500_000_000 // 500 ms
+            let probeSession = EngineHealthProbe.makeDirectEphemeralSession(timeoutSeconds: 3.0)
+            defer { probeSession.invalidateAndCancel() }
 
-                do {
-                    let version = try await EngineHealthProbe.fetchVersion(
-                        baseURL: baseURL,
-                        transport: nil,
-                        session: probeSession
-                    )
-                    state.runningURL = baseURL
-                    onProgress?(EngineBootProgress(
-                        step: "ready",
-                        detail: "Ace Stream \(version.version) ready on 127.0.0.1:\(bridge.localPort) (dns=\(dnsStatus ?? "unknown"))",
-                        logTail: serialLog.tail()
-                    ))
-                    return baseURL
-                } catch {
-                    // Engine still warming up under Rosetta; retry after backoff.
+            while Date() < deadline {
+                try Task.checkCancellation()
+                guard state.vm === vm else {
+                    throw CancellationError()
                 }
+
+                if let stopReason = state.unexpectedStopReason {
+                    let tail = serialLog.tail()
+                    await teardownAttempt(vm: vm, bridge: bridge)
+                    throw EngineProviderError.healthCheckFailed("\(stopReason)\n\(tail)")
+                }
+
+                let dnsStatus = serialLog.readyDNSStatus()
+                if dnsStatus == nil {
+                    emitProgressIfChanged(
+                        step: "booting_guest",
+                        detail: "Booting guest kernel, Rosetta & network...",
+                        logTail: serialLog.tail()
+                    )
+                } else {
+                    let dnsSummary = dnsStatus == "ok" ? "DNS OK" : "DNS unavailable"
+                    emitProgressIfChanged(
+                        step: "waiting_engine",
+                        detail: "Guest ready (\(dnsSummary)); waiting for Ace Stream API...",
+                        logTail: serialLog.tail()
+                    )
+
+                    do {
+                        let version = try await EngineHealthProbe.fetchVersion(
+                            baseURL: baseURL,
+                            transport: nil,
+                            session: probeSession
+                        )
+                        try Task.checkCancellation()
+                        guard state.vm === vm else {
+                            throw CancellationError()
+                        }
+
+                        state.runningURL = baseURL
+                        if dnsStatus == "ok" {
+                            emitProgressIfChanged(
+                                step: "ready",
+                                detail: "Ace Stream \(version.version) ready on 127.0.0.1:\(bridge.localPort) (dns=ok)",
+                                logTail: serialLog.tail()
+                            )
+                        } else {
+                            emitProgressIfChanged(
+                                step: "ready_degraded",
+                                detail: "Engine ready · DNS unavailable (127.0.0.1:\(bridge.localPort))",
+                                logTail: serialLog.tail()
+                            )
+                        }
+                        return baseURL
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        try Task.checkCancellation()
+                        guard state.vm === vm else {
+                            throw CancellationError()
+                        }
+                        // Engine still warming up under Rosetta; retry after backoff.
+                    }
+                }
+
+                try await Task.sleep(nanoseconds: backoffNs)
+                try Task.checkCancellation()
+                guard state.vm === vm else {
+                    throw CancellationError()
+                }
+                backoffNs = min(maxBackoffNs, backoffNs + 50_000_000)
             }
 
-            try await Task.sleep(nanoseconds: backoffNs)
-            backoffNs = min(maxBackoffNs, backoffNs + 50_000_000)
+            let finalTail = serialLog.tail()
+            await teardownAttempt(vm: vm, bridge: bridge)
+            throw EngineProviderError.bootTimeout(logTail: finalTail)
+        } catch is CancellationError {
+            await teardownAttempt(vm: vm, bridge: bridge)
+            throw CancellationError()
+        } catch {
+            if state.vm === vm {
+                await teardownAttempt(vm: vm, bridge: bridge)
+            }
+            throw error
         }
-
-        let finalTail = serialLog.tail()
-        await stopVM()
-        throw EngineProviderError.bootTimeout(logTail: finalTail)
     }
 
-    func stopVM() async {
-        state.runningURL = nil
-
-        if let bridge = state.bridge {
-            state.bridge = nil
-            bridge.stop()
-        }
-
-        if let vm = state.vm {
+    private func teardownAttempt(vm: VZVirtualMachine, bridge: VsockTCPBridge) async {
+        if state.vm === vm {
+            await stopVM()
+        } else {
+            // Superseded by a concurrent stopVM/startVM while vm.start was in flight (P1-2).
+            let bridgeTask = Task.detached(priority: .userInitiated) {
+                bridge.stop()
+            }
             if vm.canStop {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     vm.stop { _ in
@@ -407,22 +465,56 @@ private actor VMRuntimeActor {
                 }
             }
             vm.delegate = nil
-            state.vm = nil
+            await bridgeTask.value
         }
+    }
 
+    func stopVM() async {
+        // Clear active references synchronously on the VM actor queue first so any
+        // pending connectVsockSync fails immediately instead of stalling bridge.stop() (P2-3).
+        let bridgeToStop = state.bridge
+        let vmToStop = state.vm
+        let outPipe = state.serialOutPipe
+        let inPipe = state.serialInPipe
+
+        state.runningURL = nil
+        state.bridge = nil
+        state.vm = nil
         state.delegate = nil
         state.socketDevice = nil
+        state.serialOutPipe = nil
+        state.serialInPipe = nil
 
-        if let outPipe = state.serialOutPipe {
+        // Stop the bridge off the VM actor queue so blocked connectVsockSync calls cannot deadlock (P2-3).
+        let bridgeStopTask = bridgeToStop.map { bridge in
+            Task.detached(priority: .userInitiated) {
+                bridge.stop()
+            }
+        }
+
+        if let vm = vmToStop {
+            if vm.canStop {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    vm.stop { _ in
+                        continuation.resume()
+                    }
+                }
+            }
+            vm.delegate = nil
+        }
+
+        if let outPipe {
             outPipe.fileHandleForReading.readabilityHandler = nil
             try? outPipe.fileHandleForReading.close()
             try? outPipe.fileHandleForWriting.close()
-            state.serialOutPipe = nil
         }
-        if let inPipe = state.serialInPipe {
+        if let inPipe {
             try? inPipe.fileHandleForReading.close()
             try? inPipe.fileHandleForWriting.close()
-            state.serialInPipe = nil
+        }
+
+        if let bridgeStopTask {
+            await bridgeStopTask.value
         }
     }
 

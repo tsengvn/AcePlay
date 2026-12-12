@@ -280,6 +280,13 @@ def resolve_wheels(wheels_cfg: List[Dict]) -> Tuple[List[str], List[Dict[str, st
     return paths, meta
 
 
+def strip_dot_slash(path: str) -> str:
+    """Strip exact leading './' (and repeated './') without eating leading '.' from dotfiles (P2-10)."""
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
 class NewcCpioWriter:
     """Streams entries directly into Linux initramfs newc cpio (uid=gid=0, zero APFS extraction)."""
 
@@ -294,7 +301,7 @@ class NewcCpioWriter:
 
     @staticmethod
     def _norm(path: str) -> str:
-        p = posixpath.normpath("/" + path.lstrip("./")).lstrip("/")
+        p = posixpath.normpath("/" + strip_dot_slash(path)).lstrip("/")
         if p in ("", ".") or p.startswith(".."):
             raise ValueError(f"Invalid cpio path: {path!r} -> {p!r}")
         return p
@@ -398,7 +405,7 @@ def extract_kernel_and_modules(linux_virt_apk: str, image_out_path: str) -> Tupl
 
     with tarfile.open(linux_virt_apk, "r:gz") as tf:
         for m in tf.getmembers():
-            n = m.name.lstrip("./")
+            n = strip_dot_slash(m.name)
             if n == "boot/vmlinuz-virt":
                 vmlinuz = tf.extractfile(m).read()
             elif n.startswith("boot/config-"):
@@ -538,7 +545,7 @@ def stream_alpine_userland(cpio: NewcCpioWriter, alpine_paths: Dict[str, str]) -
     for pkg in ["musl", "libcrypto3", "libssl3", "readline", "libncursesw", "ncurses-libs", "socat"]:
         with tarfile.open(alpine_paths[pkg], "r:gz") as tf:
             for m in tf.getmembers():
-                n = m.name.lstrip("./")
+                n = strip_dot_slash(m.name)
                 if not n or n.startswith(".") or n in skip_exact:
                     continue
                 if n.startswith("etc/ssl/ct_log_list") or n.startswith("usr/share/doc") or n.startswith("usr/share/man"):
@@ -571,7 +578,7 @@ def stream_ubuntu_glibc(cpio: NewcCpioWriter, ubuntu_tar_path: str) -> None:
 
     with tarfile.open(ubuntu_tar_path, "r:gz") as tf:
         for m in tf.getmembers():
-            n = m.name.lstrip("./")
+            n = strip_dot_slash(m.name)
             if n in wanted_etc and m.isfile():
                 cpio.add_file(n, tf.extractfile(m).read(), mode=0o644)
                 continue
@@ -637,7 +644,7 @@ def stream_pbs_python(cpio: NewcCpioWriter, pbs_tar_path: str) -> None:
     seen_files: Dict[str, Tuple[bytes, int]] = {}
     with tarfile.open(pbs_tar_path, "r:gz") as tf:
         for m in tf.getmembers():
-            n = m.name.lstrip("./")
+            n = strip_dot_slash(m.name)
             if n == "python" or n == "":
                 continue
             if n.startswith("python/"):
@@ -653,7 +660,7 @@ def stream_pbs_python(cpio: NewcCpioWriter, pbs_tar_path: str) -> None:
                 cpio.add_symlink(dst, m.linkname)
             elif m.islnk():
                 # Convert intra-archive hardlinks cleanly to symlinks or file copies
-                link_rel = m.linkname.lstrip("./")
+                link_rel = strip_dot_slash(m.linkname)
                 if link_rel.startswith("python/"):
                     link_rel = link_rel[len("python/"):]
                 if link_rel in seen_files:
@@ -703,7 +710,7 @@ def stream_acestream(cpio: NewcCpioWriter, acestream_tar_path: str) -> Dict[str,
 
     with tarfile.open(acestream_tar_path, "r:gz") as tf:
         for m in tf.getmembers():
-            n = m.name.lstrip("./")
+            n = strip_dot_slash(m.name)
             if not n:
                 continue
             if "s390x" in n and n.endswith(".whl"):
@@ -778,7 +785,7 @@ case "$1" in
         ip addr flush dev "$interface" 2>/dev/null || true
         ip link set "$interface" up
         ;;
-    renew|bound)
+    bound)
         ip addr flush dev "$interface" 2>/dev/null || true
         ip addr add "${ip}/${mask}" dev "$interface"
         if [ -n "$router" ]; then
@@ -798,7 +805,32 @@ case "$1" in
             fi
         } > /etc/resolv.conf.tmp
         mv /etc/resolv.conf.tmp /etc/resolv.conf
-        echo "[udhcpc] $1 iface=$interface ip=$ip/$mask gw=$router dns=$dns"
+        echo "[udhcpc] bound iface=$interface ip=$ip/$mask gw=$router dns=$dns"
+        ;;
+    renew)
+        # P2-12: Only flush interface addresses when the assigned IP/mask actually changed
+        if ! ip -4 addr show dev "$interface" 2>/dev/null | grep -q "inet ${ip}/${mask}"; then
+            ip addr flush dev "$interface" 2>/dev/null || true
+            ip addr add "${ip}/${mask}" dev "$interface"
+        fi
+        if [ -n "$router" ]; then
+            for gw in $router; do
+                ip route replace default via "$gw" dev "$interface" && break
+            done
+        fi
+        {
+            [ -n "$domain" ] && echo "search $domain"
+            if [ -n "$dns" ]; then
+                for ns in $dns; do
+                    echo "nameserver $ns"
+                done
+            else
+                echo "nameserver 1.1.1.1"
+                echo "nameserver 8.8.8.8"
+            fi
+        } > /etc/resolv.conf.tmp
+        mv /etc/resolv.conf.tmp /etc/resolv.conf
+        echo "[udhcpc] renew iface=$interface ip=$ip/$mask gw=$router dns=$dns"
         ;;
 esac
 """
@@ -869,8 +901,8 @@ else
     echo "[init] ERROR: failed to mount rosetta virtiofs"
 fi
 
-# E10: Keep clock disciplined across host sleep/wake
-ntpd -n -p time.apple.com >/dev/null 2>&1 &
+# E10 / P2-11: Periodic one-shot NTP sync every 120s so guest clock recovers promptly after long host sleep
+( while :; do ntpd -n -q -p time.apple.com >/dev/null 2>&1 || true; sleep 120; done ) &
 
 # E3: Native arm64 vsock -> localhost TCP bridge (6878)
 /usr/bin/socat VSOCK-LISTEN:6878,reuseaddr,fork TCP:127.0.0.1:6878 2>&1 &

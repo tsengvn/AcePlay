@@ -74,11 +74,14 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
         var onError: (@Sendable (String) -> Void)?
     }
 
+    private static let logger = Logger(subsystem: "com.aceplay.player", category: "mpv")
+
     private struct LifecycleState: Sendable {
         var mpvHandle: SendableOpaquePointer?
         var eventCallbackBoxPtr: SendableRawPointer?
         var isDrainScheduled: Bool = false
         var isShutdown: Bool = false
+        var securityHardeningError: String? = nil
     }
 
     private struct SnapshotAccumulator {
@@ -178,12 +181,37 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             ("demuxer-lavf-o", "protocol_whitelist=[http,tcp]"),
         ]
 
+        let mandatorySecurityKeys: Set<String> = [
+            "ytdl",
+            "load-scripts",
+            "config",
+            "load-unsafe-playlists",
+            "demuxer-lavf-o",
+        ]
+        var failedSecurityOptions: [String] = []
+
         for (key, value) in renderingOptions + securityOptions {
             let rc = mpv_set_option_string(mpv, key, value)
             if rc < 0 {
                 let msg = mpv_error_string(rc).map { String(cString: $0) } ?? "error \(rc)"
-                failedOptions.append("\(key)=\(value) (\(msg))")
+                let detail = "\(key)=\(value) (\(msg))"
+                failedOptions.append(detail)
+                if mandatorySecurityKeys.contains(key) {
+                    failedSecurityOptions.append(detail)
+                }
             }
+        }
+
+        if !failedSecurityOptions.isEmpty {
+            let errMsg = "Refusing playback: failed to apply mandatory mpv security options: \(failedSecurityOptions.joined(separator: ", "))"
+            Self.logger.error("\(errMsg, privacy: .public)")
+            lifecycleLock.withLock { state in
+                state.securityHardeningError = errMsg
+                state.isShutdown = true
+            }
+            mpv_terminate_destroy(mpv)
+            emitErrorSync(errMsg)
+            return
         }
 
         let displayFPS = hostView.initialDisplayFPS
@@ -247,6 +275,11 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
     }
 
     public func load(url: URL) {
+        if let hardeningError = lifecycleLock.withLock({ $0.securityHardeningError }) {
+            emitErrorSync(hardeningError)
+            return
+        }
+
         guard let scheme = url.scheme?.lowercased(), scheme == "http",
               let host = url.host, !host.isEmpty
         else {

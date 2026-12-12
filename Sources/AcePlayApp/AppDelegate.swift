@@ -78,14 +78,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         handleIncomingURLs(urls)
     }
 
-    func application(_ sender: NSApplication, openFile filename: String) -> Bool {
-        let url = URL(fileURLWithPath: filename)
-        if coordinator == nil {
-            pendingOpenURLs.append(url)
-        } else {
-            handleIncomingURLs([url])
-        }
-        return true
+    func windowWillClose(_ notification: Notification) {
+        // P2-15: Stop audio/stream playback when closing the player window while keeping the VM warm (F1).
+        coordinator?.cancelCurrentStream()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -186,7 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let symbolName: String
         switch coordinator.engineState {
         case .ready:
-            symbolName = "dot.radiowaves.left.and.right"
+            symbolName = coordinator.isEngineDNSDegraded ? "exclamationmark.triangle" : "dot.radiowaves.left.and.right"
         case .booting:
             symbolName = "arrow.triangle.2.circlepath"
         case .rosettaMissing, .error:
@@ -432,6 +427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             _ = coordinator.engineBadgeText
             _ = coordinator.engineState
             _ = coordinator.engineStateLabel
+            _ = coordinator.isEngineDNSDegraded
             _ = coordinator.isFloatOnTop
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in

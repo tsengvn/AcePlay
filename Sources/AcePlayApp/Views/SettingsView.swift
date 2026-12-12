@@ -7,16 +7,13 @@ struct SettingsView: View {
     @Bindable var coordinator: PlayerCoordinator
 
     @State private var selectedModeIsBundled: Bool = true
-    @State private var remoteHost: String = "127.0.0.1"
+    @State private var remoteHost: String = ""
     @State private var remotePortText: String = "6878"
     @State private var remoteValidationError: String?
     @State private var autoStartVM: Bool = true
     @State private var deinterlace: Bool = true
     @State private var defaultAudioLang: String = "en"
-
-    private var vlcInstalled: Bool {
-        ExternalPlayerLauncher.vlcApplicationURL() != nil
-    }
+    @State private var vlcInstalled: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -61,7 +58,7 @@ struct SettingsView: View {
             HStack {
                 Spacer()
                 Button {
-                    applyAndClose()
+                    savePlaybackAndClose()
                 } label: {
                     Text("Done")
                         .font(.system(size: 12, weight: .semibold))
@@ -86,9 +83,10 @@ struct SettingsView: View {
         .shadow(color: .black.opacity(0.6), radius: 30, y: 16)
         .onAppear {
             loadFromCoordinator()
+            vlcInstalled = ExternalPlayerLauncher.vlcApplicationURL() != nil
         }
         .onExitCommand {
-            applyAndClose()
+            savePlaybackAndClose()
         }
     }
 
@@ -287,6 +285,8 @@ struct SettingsView: View {
         switch coordinator.settings.engineMode {
         case .bundledVM:
             selectedModeIsBundled = true
+            remoteHost = ""
+            remotePortText = "6878"
         case .remote(let host, let port):
             selectedModeIsBundled = false
             remoteHost = host
@@ -310,21 +310,14 @@ struct SettingsView: View {
         }
     }
 
-    private func applyAndClose() {
+    /// P2-1: Done and ESC persist only playback/auto-start toggles without committing an unapplied Remote form.
+    private func savePlaybackAndClose() {
         var updated = coordinator.settings
         updated.autoStartVM = autoStartVM
         updated.deinterlace = deinterlace
         updated.defaultAudioLang = defaultAudioLang
-
-        if selectedModeIsBundled {
-            updated.engineMode = .bundledVM
-            coordinator.saveSettings(updated)
-            coordinator.isSettingsPresented = false
-        } else if let (host, port) = validateRemoteInputs() {
-            updated.engineMode = .remote(host: host, port: port)
-            coordinator.saveSettings(updated)
-            coordinator.isSettingsPresented = false
-        }
+        coordinator.saveSettings(updated, restartEngineIfModeChanged: false)
+        coordinator.isSettingsPresented = false
     }
 
     private func prefRow<Content: View>(label: String, @ViewBuilder trailing: () -> Content) -> some View {

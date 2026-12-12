@@ -178,18 +178,18 @@ public final class VsockTCPBridge: @unchecked Sendable {
             return
         }
         isStopped = true
-        let fdsToWake = Array(activeFDs)
+
+        // Shutdown listener and every active bridged fd while holding stateLock
+        // so workers cannot unregister/close an fd and allow fd-number reuse first (P2-5, S9).
+        _ = Darwin.shutdown(listenFD, SHUT_RDWR)
+        for fd in activeFDs {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+        }
         stateLock.unlock()
 
         // Wake the poll() accept loop immediately.
         var wakeByte: UInt8 = 1
         _ = Darwin.write(wakeWriteFD, &wakeByte, 1)
-
-        // Shutdown listener and every active bridged fd so blocked reads/writes wake up immediately (S9).
-        _ = Darwin.shutdown(listenFD, SHUT_RDWR)
-        for fd in fdsToWake {
-            _ = Darwin.shutdown(fd, SHUT_RDWR)
-        }
 
         // Wait briefly for in-flight connection worker threads to unwind and close their fds.
         _ = activeConnectionsGroup.wait(timeout: .now() + .seconds(2))
@@ -269,12 +269,9 @@ public final class VsockTCPBridge: @unchecked Sendable {
 
     private func handleClient(clientFD: Int32) {
         registerActiveFD(clientFD)
-        var shouldCloseClient = true
         defer {
             unregisterActiveFD(clientFD)
-            if shouldCloseClient {
-                _ = Darwin.close(clientFD)
-            }
+            _ = Darwin.close(clientFD)
         }
 
         // 1. Read first HTTP request header block with a bounded timeout so slow clients cannot stall teardown.
@@ -331,8 +328,6 @@ public final class VsockTCPBridge: @unchecked Sendable {
 
         Self.pump(from: clientFD, to: upstreamFD)
         reverseDone.wait()
-
-        shouldCloseClient = true
     }
 
     private func readInitialHTTPHeaders(from fd: Int32) -> Data? {
@@ -368,9 +363,9 @@ public final class VsockTCPBridge: @unchecked Sendable {
         return accumulated
     }
 
-    /// Validates first HTTP request headers per E25:
+    /// Validates first HTTP request headers per E25 / P1-1:
     /// - Must contain exactly one `Host` header equal to `127.0.0.1:<port>` or `localhost:<port>` (case-insensitive)
-    /// - If any `Origin` header is present, every value must be `"null"` (case-insensitive)
+    /// - Rejects ANY `Origin` header (including `Origin: null`) and ANY `Sec-Fetch-*` header (browser requests)
     internal static func validateFirstHTTPRequestHeaders(_ rawRequest: Data, allowedPort: UInt16) -> Bool {
         let crlfcrlf = Data([0x0D, 0x0A, 0x0D, 0x0A])
         let lflf = Data([0x0A, 0x0A])
@@ -414,10 +409,8 @@ public final class VsockTCPBridge: @unchecked Sendable {
                 if !allowedHosts.contains(value) {
                     return false
                 }
-            } else if name == "origin" {
-                if value != "null" {
-                    return false
-                }
+            } else if name == "origin" || name.hasPrefix("sec-fetch-") {
+                return false
             }
         }
 

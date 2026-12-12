@@ -4,6 +4,7 @@ import AcePlayer
 import AppKit
 import Foundation
 import Observation
+import os
 
 @MainActor
 @Observable
@@ -73,6 +74,9 @@ public final class PlayerCoordinator {
     @ObservationIgnored private var activeSession: AceStreamSession?
     @ObservationIgnored private var activeSource: AceStreamSource?
     @ObservationIgnored private var streamGeneration: UInt64 = 0
+    @ObservationIgnored private var engineEpoch: UInt64 = 0
+    @ObservationIgnored private var didAttemptVMRecoveryForCurrentStream: Bool = false
+    @ObservationIgnored private var didRetryPlaybackForCurrentSession: Bool = false
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var engineBootTask: Task<URL, Error>?
     @ObservationIgnored private var wakeRecoveryTask: Task<Void, Never>?
@@ -82,6 +86,8 @@ public final class PlayerCoordinator {
 
     public var uiMode: UIMode = .empty
     public var engineState: EngineLifecycleState = .stopped
+    public var isEngineDNSDegraded: Bool = false
+    public var isCurrentStreamLive: Bool = true
     public var isRosettaMissing: Bool = false
     public var isInstallingRosetta: Bool = false
 
@@ -154,6 +160,14 @@ public final class PlayerCoordinator {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.uiMode == .playing {
+                    // P2-7: Auto-retry load once on the same playbackURL; on second failure tear down session before showing error.
+                    if !self.didRetryPlaybackForCurrentSession, let session = self.activeSession {
+                        self.didRetryPlaybackForCurrentSession = true
+                        self.showTransientNotice("Playback stalled — reconnecting stream…")
+                        self.player.load(url: session.playbackURL)
+                        return
+                    }
+                    self.teardownActiveStreamSession()
                     self.presentError(
                         title: "Playback Error",
                         message: message,
@@ -183,7 +197,7 @@ public final class PlayerCoordinator {
             let prefix: String
             switch settings.engineMode {
             case .bundledVM:
-                prefix = "VM \(port)"
+                prefix = isEngineDNSDegraded ? "VM \(port) · No DNS" : "VM \(port)"
             case .remote:
                 prefix = "Remote \(port)"
             }
@@ -215,6 +229,9 @@ public final class PlayerCoordinator {
             let activeText = hasActiveSession ? "\(currentStats?.peers ?? 0) peers" : "0 active"
             switch settings.engineMode {
             case .bundledVM:
+                if isEngineDNSDegraded {
+                    return "Engine ready · DNS unavailable · \(endpoint)"
+                }
                 return "Bundled Engine Ready · \(endpoint) · \(activeText)"
             case .remote:
                 return "Remote Engine Ready · \(endpoint) · \(activeText)"
@@ -393,7 +410,7 @@ public final class PlayerCoordinator {
     public func play(url: URL) {
         if url.isFileURL {
             let ext = url.pathExtension.lowercased()
-            guard ext == "acelive" || ext == "torrent" else {
+            guard ext == "acelive" else {
                 presentError(
                     title: "Unsupported File",
                     message: "Drop an .acelive transport file or paste an acestream:// link.",
@@ -430,6 +447,10 @@ public final class PlayerCoordinator {
     }
 
     public func retryCurrentStream() {
+        retryCurrentStream(resetVMRecovery: true)
+    }
+
+    private func retryCurrentStream(resetVMRecovery: Bool) {
         guard let source = activeSource else {
             if !activeSourceString.isEmpty {
                 play(rawInput: activeSourceString, preferredTitle: activeChannelTitle.isEmpty ? nil : activeChannelTitle)
@@ -439,11 +460,17 @@ public final class PlayerCoordinator {
         startPlayback(
             source: source,
             rawInput: activeSourceString,
-            title: activeChannelTitle.isEmpty ? Self.deriveTitle(for: source, rawInput: activeSourceString) : activeChannelTitle
+            title: activeChannelTitle.isEmpty ? Self.deriveTitle(for: source, rawInput: activeSourceString) : activeChannelTitle,
+            resetVMRecovery: resetVMRecovery
         )
     }
 
     public func cancelCurrentStream() {
+        teardownActiveStreamSession()
+        uiMode = .empty
+    }
+
+    private func teardownActiveStreamSession() {
         streamGeneration &+= 1
         streamTask?.cancel()
         streamTask = nil
@@ -464,18 +491,25 @@ public final class PlayerCoordinator {
                 await oldClient.stopStream(commandURL: oldSession.commandURL)
             }
         }
-
-        uiMode = .empty
     }
 
     // MARK: - Generation-Guarded Stream Start & Polling (E14)
 
-    private func startPlayback(source: AceStreamSource, rawInput: String, title: String) {
+    private func startPlayback(
+        source: AceStreamSource,
+        rawInput: String,
+        title: String,
+        resetVMRecovery: Bool = true
+    ) {
         onRequestShowWindow?()
 
         // 1. Increment generation, cancel prior tasks, clear stale playback
         streamGeneration &+= 1
         let myGen = streamGeneration
+        if resetVMRecovery {
+            didAttemptVMRecoveryForCurrentStream = false
+        }
+        didRetryPlaybackForCurrentSession = false
 
         streamTask?.cancel()
         streamTask = nil
@@ -492,6 +526,7 @@ public final class PlayerCoordinator {
         activeSession = nil
         hasActiveSession = false
         currentStats = nil
+        isCurrentStreamLive = true
 
         activeSource = source
         activeSourceString = rawInput
@@ -536,27 +571,18 @@ public final class PlayerCoordinator {
             let endpoint = Self.formatEndpoint(baseURL)
             updateBootStep(
                 index: 0,
-                title: settings.engineMode == .bundledVM ? "Engine VM ready" : "Remote Engine ready",
+                title: settings.engineMode == .bundledVM
+                    ? (isEngineDNSDegraded ? "Engine VM ready (DNS unavailable)" : "Engine VM ready")
+                    : "Remote Engine ready",
                 status: .done,
                 detail: endpoint
             )
             updateBootStep(index: 1, status: .active, detail: "Requesting stream session…")
             bootProgressText = "Connecting to P2P swarm…"
 
-            // 4. Generate fresh pid & startStream
+            // 4. Generate fresh pid & startStream (P2-19: delegate all sources including .localFile to AceEngineClient)
             let pid = UUID().uuidString
-            let session: AceStreamSession
-            switch source {
-            case .localFile(let fileURL):
-                let data = try Data(contentsOf: fileURL)
-                session = try await client.startStream(
-                    transportFileData: data,
-                    filename: fileURL.lastPathComponent,
-                    pid: pid
-                )
-            default:
-                session = try await client.startStream(source: source, pid: pid)
-            }
+            let session = try await client.startStream(source: source, pid: pid)
 
             guard myGen == streamGeneration, !Task.isCancelled else {
                 Task.detached {
@@ -567,6 +593,7 @@ public final class PlayerCoordinator {
 
             activeSession = session
             hasActiveSession = true
+            isCurrentStreamLive = session.isLive
 
             // 5. Poll fetchStats(statURL:) every 1 s, waiting for status == .dl before player.load
             var hasStartedPlayback = false
@@ -666,6 +693,31 @@ public final class PlayerCoordinator {
     }
 
     private func handleStreamError(_ error: Error) {
+        // P2-2: Automatically reboot bundled VM once on HTTP 502 or networkError (dead VM recovery).
+        if settings.engineMode == .bundledVM,
+           !didAttemptVMRecoveryForCurrentStream,
+           activeSource != nil,
+           let engineError = error as? AceEngineError
+        {
+            let shouldRecover: Bool
+            switch engineError {
+            case .httpStatus(502, _), .networkError:
+                shouldRecover = true
+            default:
+                shouldRecover = false
+            }
+            if shouldRecover {
+                didAttemptVMRecoveryForCurrentStream = true
+                engineState = .stopped
+                engineClient = nil
+                engineBaseURL = nil
+                isEngineDNSDegraded = false
+                showTransientNotice("Engine VM disconnected — rebooting automatically…")
+                retryCurrentStream(resetVMRecovery: false)
+                return
+            }
+        }
+
         if let providerError = error as? EngineProviderError {
             switch providerError {
             case .rosettaNotInstalled:
@@ -756,20 +808,26 @@ public final class PlayerCoordinator {
         }
 
         if let existingBoot = engineBootTask, activeEngineMode == settings.engineMode {
+            let epoch = engineEpoch
             let url = try await existingBoot.value
+            guard epoch == engineEpoch else {
+                throw CancellationError()
+            }
             let client = engineClient ?? AceEngineClient(baseURL: url)
             engineClient = client
             return (client, url)
         }
 
-        // Stop any previous provider if engine mode changed
+        // Stop any previous provider if engine mode changed (P1-2: bump engineEpoch)
         if let oldProvider = engineProvider, activeEngineMode != settings.engineMode {
+            engineEpoch &+= 1
             engineBootTask?.cancel()
             engineBootTask = nil
             await oldProvider.stop()
             engineProvider = nil
             engineClient = nil
             engineBaseURL = nil
+            isEngineDNSDegraded = false
         }
 
         let mode = settings.engineMode
@@ -786,21 +844,30 @@ public final class PlayerCoordinator {
             isRosettaMissing = false
         }
 
+        let epoch = engineEpoch
         let provider = makeProvider(for: mode)
         engineProvider = provider
         activeEngineMode = mode
+        isEngineDNSDegraded = false
         engineState = .booting
 
         let bootTask = Task<URL, Error> { @MainActor [weak self] in
             let url = try await provider.start { [weak self] progress in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.engineEpoch == epoch else { return }
+                    if progress.step == "ready_degraded" {
+                        self.isEngineDNSDegraded = true
+                    } else if progress.step == "ready" {
+                        self.isEngineDNSDegraded = false
+                    }
                     if !progress.logTail.isEmpty {
                         self.bootLogTail = progress.logTail
                     }
                     if self.uiMode == .booting {
-                        self.bootProgressText = progress.detail.isEmpty ? progress.step : "\(progress.step): \(progress.detail)"
-                        self.updateBootStep(index: 0, title: progress.step, status: .active, detail: progress.detail)
+                        // P2-16: Keep clean human-readable step title; put progress.detail in subtitle.
+                        let detailText = progress.detail.isEmpty ? Self.humanStepLabel(for: progress.step) : progress.detail
+                        self.bootProgressText = detailText
+                        self.updateBootStep(index: 0, status: .active, detail: detailText)
                     }
                 }
             }
@@ -811,6 +878,10 @@ public final class PlayerCoordinator {
 
         do {
             let url = try await bootTask.value
+            // P1-2: Never overwrite newer state if restartEngine / mode switch / shutdown bumped engineEpoch.
+            guard epoch == engineEpoch else {
+                throw CancellationError()
+            }
             engineBootTask = nil
             let client = AceEngineClient(baseURL: url)
             engineBaseURL = url
@@ -821,12 +892,14 @@ public final class PlayerCoordinator {
             }
             return (client, url)
         } catch {
-            engineBootTask = nil
-            if let providerError = error as? EngineProviderError, providerError == .rosettaNotInstalled {
-                isRosettaMissing = true
-                engineState = .rosettaMissing
-            } else if !(error is CancellationError) {
-                engineState = .error(error.localizedDescription)
+            if epoch == engineEpoch {
+                engineBootTask = nil
+                if let providerError = error as? EngineProviderError, providerError == .rosettaNotInstalled {
+                    isRosettaMissing = true
+                    engineState = .rosettaMissing
+                } else if !(error is CancellationError) {
+                    engineState = .error(error.localizedDescription)
+                }
             }
             throw error
         }
@@ -878,6 +951,8 @@ public final class PlayerCoordinator {
     public func restartEngine(retryStreamAfter: Bool = false) {
         let shouldRetry = retryStreamAfter && activeSource != nil
         streamGeneration &+= 1
+        engineEpoch &+= 1
+        let restartEpoch = engineEpoch
         streamTask?.cancel()
         streamTask = nil
         engineBootTask?.cancel()
@@ -896,6 +971,7 @@ public final class PlayerCoordinator {
         engineClient = nil
         engineBaseURL = nil
         engineProvider = nil
+        isEngineDNSDegraded = false
         engineState = .booting
 
         showTransientNotice("Restarting Engine…")
@@ -912,6 +988,7 @@ public final class PlayerCoordinator {
                     await oldProvider.stop()
                 }
             }
+            guard self.engineEpoch == restartEpoch else { return }
             self.engineState = .stopped
             if shouldRetry {
                 self.retryCurrentStream()
@@ -1001,9 +1078,9 @@ public final class PlayerCoordinator {
     }
 
     public func snapToLive() {
-        guard uiMode == .playing else { return }
-        // Seek forward to live edge in mpv demuxer cache
-        player.seek(relativeSeconds: 600)
+        guard uiMode == .playing, let session = activeSession else { return }
+        // P2-8: Reload playbackURL directly for guaranteed live edge instead of seeking +600s.
+        player.load(url: session.playbackURL)
         if playbackSnapshot.isPaused {
             player.setPaused(false)
         }
@@ -1084,13 +1161,17 @@ public final class PlayerCoordinator {
             defer { self.isTestingRemote = false }
 
             do {
-                let validHost = try AceLinkParser.validateRemoteHost(rawHost)
-                let provider = RemoteEngineProvider(host: validHost, port: port)
-                let baseURL = try await provider.start(onProgress: nil)
-                let client = AceEngineClient(baseURL: baseURL)
-                let ver = try await client.version()
+                // P2-19: Single get_version probe via RemoteEngineProvider.start(onProgress:).
+                let readyDetail = OSAllocatedUnfairLock<String?>(initialState: nil)
+                let provider = RemoteEngineProvider(host: rawHost, port: port)
+                _ = try await provider.start { progress in
+                    if progress.step == "ready" {
+                        readyDetail.withLock { $0 = progress.detail }
+                    }
+                }
                 self.remoteTestSucceeded = true
-                self.remoteTestStatus = "OK · v\(ver.version)"
+                let detail = readyDetail.withLock { $0 }
+                self.remoteTestStatus = detail.map { "OK · \($0)" } ?? "OK"
             } catch {
                 self.remoteTestSucceeded = false
                 self.remoteTestStatus = error.localizedDescription
@@ -1115,10 +1196,11 @@ public final class PlayerCoordinator {
         }
     }
 
-    // MARK: - Clean Termination (E22)
+    // MARK: - Clean Termination (E22, P1-2, P2-3)
 
     public func shutdownForTermination() async {
         streamGeneration &+= 1
+        engineEpoch &+= 1
         streamTask?.cancel()
         streamTask = nil
         engineBootTask?.cancel()
@@ -1134,24 +1216,25 @@ public final class PlayerCoordinator {
         activeSession = nil
         hasActiveSession = false
 
-        // 1. Stop active stream (500 ms budget)
+        // 1. Stop active stream (strict 500 ms budget)
         if let sessionToStop, let clientToStop {
             await Self.withTimeout(seconds: 0.5) {
                 await clientToStop.stopStream(commandURL: sessionToStop.commandURL)
             }
         }
 
-        // 2. player.shutdownSync(timeoutSeconds: 2.0) off the main thread
-        await Task.detached(priority: .userInitiated) {
+        // 2 & 3. Run mpv teardown and VM stop concurrently under strict 2 s budgets (P2-3)
+        async let mpvTeardown: Void = Self.withTimeout(seconds: 2.0) {
             playerRef.shutdownSync(timeoutSeconds: 2.0)
-        }.value
-
-        // 3. await engine.stop() (2 s budget)
-        if let providerToStop {
-            await Self.withTimeout(seconds: 2.0) {
-                await providerToStop.stop()
-            }
         }
+        async let engineTeardown: Void = {
+            if let providerToStop {
+                await Self.withTimeout(seconds: 2.0) {
+                    await providerToStop.stop()
+                }
+            }
+        }()
+        _ = await (mpvTeardown, engineTeardown)
     }
 
     // MARK: - Transient Banner
@@ -1231,16 +1314,53 @@ public final class PlayerCoordinator {
         return host
     }
 
+    private static func humanStepLabel(for step: String) -> String {
+        switch step {
+        case "configuring_vm":
+            return "Configuring microVM…"
+        case "starting_vm":
+            return "Starting microVM…"
+        case "booting_guest":
+            return "Booting guest kernel & Rosetta…"
+        case "waiting_engine":
+            return "Waiting for Ace Stream engine…"
+        case "connecting_remote":
+            return "Connecting to remote engine…"
+        case "ready":
+            return "Engine ready"
+        case "ready_degraded":
+            return "Engine ready · DNS unavailable"
+        default:
+            return step
+        }
+    }
+
     private static func withTimeout(seconds: Double, operation: @escaping @Sendable () async -> Void) async {
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask {
+        // P2-3: Race unstructured tasks via CheckedContinuation so we never block past `seconds`
+        // waiting on a non-cooperative child (unlike withTaskGroup).
+        let stateLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            @Sendable func resumeOnce() {
+                let shouldResume = stateLock.withLock { alreadyResumed -> Bool in
+                    if alreadyResumed { return false }
+                    alreadyResumed = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume()
+                }
+            }
+
+            let opTask = Task.detached(priority: .userInitiated) {
                 await operation()
+                resumeOnce()
             }
-            group.addTask {
+
+            Task.detached(priority: .userInitiated) {
                 try? await Task.sleep(for: .seconds(seconds))
+                opTask.cancel()
+                resumeOnce()
             }
-            await group.next()
-            group.cancelAll()
         }
     }
 }

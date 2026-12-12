@@ -116,7 +116,7 @@ struct VsockTCPBridgeTests {
         #expect(bridge1.localPort != bridge2.localPort)
     }
 
-    @Test("Forwards valid Host and null Origin requests to upstream")
+    @Test("Forwards valid local Host requests without Origin/Sec-Fetch headers to upstream")
     func forwardsValidRequests() throws {
         let goldenBody = #"{"result": {"platform": "linux", "version": "3.2.11", "code": 3021100}, "error": null}"#
         let httpResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(goldenBody.utf8.count)\r\nConnection: close\r\n\r\n\(goldenBody)"
@@ -140,8 +140,7 @@ struct VsockTCPBridgeTests {
         let validRequests = [
             "GET /webui/api/service?method=get_version HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n",
             "GET /webui/api/service?method=get_version HTTP/1.1\r\nHost: localhost:\(port)\r\nConnection: close\r\n\r\n",
-            "GET /webui/api/service?method=get_version HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nOrigin: null\r\nConnection: close\r\n\r\n",
-            "GET /webui/api/service?method=get_version HTTP/1.1\r\nHost: LOCALHOST:\(port)\r\nOrigin: NULL\r\nConnection: close\r\n\r\n",
+            "GET /webui/api/service?method=get_version HTTP/1.1\r\nHost: LOCALHOST:\(port)\r\nConnection: close\r\n\r\n",
         ]
 
         for req in validRequests {
@@ -155,7 +154,7 @@ struct VsockTCPBridgeTests {
         }
     }
 
-    @Test("Rejects CSRF Host mismatch and non-null Origin with 403 without touching upstream")
+    @Test("Rejects CSRF Host mismatch, any Origin (including null), and Sec-Fetch-* with 403 without touching upstream")
     func rejectsCSRFWith403() throws {
         let upstreamCalls = AtomicCounter()
         let bridge = try VsockTCPBridge {
@@ -181,6 +180,12 @@ struct VsockTCPBridgeTests {
             "GET /ace/getstream?id=abc HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nOrigin: https://evil.com\r\n\r\n",
             // Localhost wrong-origin browser page
             "GET /ace/getstream?id=abc HTTP/1.1\r\nHost: localhost:\(port)\r\nOrigin: http://localhost:3000\r\n\r\n",
+            // Sandboxed iframe / data: URL null Origin bypass (P1-1)
+            "GET /webui/api/service?method=get_version HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nOrigin: null\r\n\r\n",
+            "GET /webui/api/service?method=get_version HTTP/1.1\r\nHost: LOCALHOST:\(port)\r\nOrigin: NULL\r\n\r\n",
+            // Browser Fetch Metadata headers (P1-1)
+            "GET /ace/getstream?id=abc HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+            "GET /ace/getstream?id=abc HTTP/1.1\r\nHost: localhost:\(port)\r\nSec-Fetch-Mode: no-cors\r\n\r\n",
         ]
 
         for req in forbiddenRequests {
@@ -386,7 +391,7 @@ struct VsockTCPBridgeTests {
 
         // 2. Trickled POST request spanning header terminator + body bytes
         let postBody = "ACELIVE_PAYLOAD!"
-        let postRequest = "POST /ace/getstream?format=json&pid=trickle HTTP/1.1\r\nhost: localhost:\(port)\r\nORIGIN: null\r\nContent-Length: \(postBody.utf8.count)\r\n\r\n\(postBody)"
+        let postRequest = "POST /ace/getstream?format=json&pid=trickle HTTP/1.1\r\nhost: localhost:\(port)\r\nContent-Type: application/octet-stream\r\nContent-Length: \(postBody.utf8.count)\r\n\r\n\(postBody)"
         do {
             let clientFD = try RawTCPClient.connect(port: port)
             defer { _ = Darwin.close(clientFD) }
@@ -403,10 +408,12 @@ struct VsockTCPBridgeTests {
         #expect(String(data: recorded[0], encoding: .utf8) == getRequest)
         #expect(String(data: recorded[1], encoding: .utf8) == postRequest)
 
-        // 3. Trickled CSRF requests must still be blocked with 403 without touching upstream
+        // 3. Trickled CSRF requests (including Origin: null and Sec-Fetch-*) must still be blocked with 403
         let trickledForbidden = [
             "GET /webui/api/service HTTP/1.1\r\nHost: evil.com:6878\r\n\r\n",
             "GET /webui/api/service HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nORIGIN: https://evil.com\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nOrigin: null\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nSec-Fetch-Site: cross-site\r\n\r\n",
         ]
         for badReq in trickledForbidden {
             let clientFD = try RawTCPClient.connect(port: port)
@@ -441,11 +448,11 @@ struct VsockTCPBridgeTests {
 
         let port = bridge.localPort
 
-        // Case-insensitive valid host:/ORIGIN: combinations
+        // Case-insensitive valid host: combinations (no Origin / no Sec-Fetch-*)
         let allowed = [
             "GET /webui/api/service HTTP/1.1\r\nhost: 127.0.0.1:\(port)\r\n\r\n",
-            "GET /webui/api/service HTTP/1.1\r\nHOST: LOCALHOST:\(port)\r\nORIGIN: null\r\n\r\n",
-            "GET /webui/api/service HTTP/1.1\r\nHoSt: 127.0.0.1:\(port)\r\noRiGiN: NuLl\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nHOST: LOCALHOST:\(port)\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nHoSt: 127.0.0.1:\(port)\r\n\r\n",
         ]
         for req in allowed {
             let fd = try RawTCPClient.connect(port: port)
@@ -456,13 +463,17 @@ struct VsockTCPBridgeTests {
         }
         #expect(upstreamCalls.value() == allowed.count)
 
-        // Case-insensitive blocked combinations + spoofed Host: evil.com:6878 + oversized header
+        // Case-insensitive blocked combinations + spoofed Host + any Origin (including null) + Sec-Fetch-* + oversized header
         let oversizedPadding = String(repeating: "X-Pad: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n", count: 400)
         let blocked = [
             "GET /webui/api/service HTTP/1.1\r\nUser-Agent: no-host\r\n\r\n",
             "GET /webui/api/service HTTP/1.1\r\nhost: evil.com:6878\r\n\r\n",
             "GET /webui/api/service HTTP/1.1\r\nhost: 127.0.0.1:\(port)\r\nORIGIN: https://evil.com\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nHOST: LOCALHOST:\(port)\r\nORIGIN: null\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nHoSt: 127.0.0.1:\(port)\r\noRiGiN: NuLl\r\n\r\n",
             "GET /webui/api/service HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nOrigin: null\r\nORIGIN: https://evil.com\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nsec-fetch-site: cross-site\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nSec-Fetch-Dest: empty\r\n\r\n",
             "GET /webui/api/service HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(oversizedPadding)\r\n",
         ]
         for req in blocked {

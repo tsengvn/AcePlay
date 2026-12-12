@@ -5,6 +5,7 @@ struct QuickSwitcherView: View {
     @Bindable var coordinator: PlayerCoordinator
 
     @State private var query: String = ""
+    @State private var selectedIndex: Int = 0
     @FocusState private var isInputFocused: Bool
 
     private var trimmedQuery: String {
@@ -18,6 +19,15 @@ struct QuickSwitcherView: View {
     private var filteredRecents: [ChannelRecord] {
         let favIDs = Set(coordinator.favorites.map(\.id))
         return filterChannels(coordinator.recents.filter { !favIDs.contains($0.id) })
+    }
+
+    private var allFilteredChannels: [ChannelRecord] {
+        filteredFavorites + filteredRecents
+    }
+
+    private var selectedChannelID: UUID? {
+        guard allFilteredChannels.indices.contains(selectedIndex) else { return nil }
+        return allFilteredChannels[selectedIndex].id
     }
 
     private var directPlayableSource: AceStreamSource? {
@@ -35,152 +45,11 @@ struct QuickSwitcherView: View {
                 }
 
             VStack(spacing: 0) {
-                // Input row
-                HStack(spacing: 8) {
-                    Image(systemName: "command")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.65))
-
-                    TextField(
-                        "Paste acestream:// link, infohash, magnet, or filter channels…",
-                        text: $query
-                    )
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.white)
-                    .focused($isInputFocused)
-                    .onSubmit {
-                        submitQuery()
-                    }
-
-                    if !trimmedQuery.isEmpty {
-                        Button {
-                            submitQuery()
-                        } label: {
-                            Text("↵ Play")
-                                .font(.system(size: 11, weight: .semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color.blue)
-                                .clipShape(RoundedRectangle(cornerRadius: 5))
-                                .foregroundStyle(.white)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Button {
-                        coordinator.isPalettePresented = false
-                    } label: {
-                        Text("ESC")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
-                            .background(Color.white.opacity(0.12))
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                            .foregroundStyle(.white.opacity(0.85))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 11)
-
+                inputRow
                 Divider()
                     .overlay(Color.white.opacity(0.1))
-
-                // Results list
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if directPlayableSource != nil {
-                            Button {
-                                coordinator.play(rawInput: trimmedQuery)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "play.circle.fill")
-                                        .foregroundStyle(Color.blue)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("Play Stream Input")
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(.white)
-                                        Text(trimmedQuery)
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundStyle(.white.opacity(0.65))
-                                            .lineLimit(1)
-                                    }
-                                    Spacer()
-                                    Text("↵")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(0.6))
-                                }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 7)
-                                .background(Color.blue.opacity(0.22))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7)
-                                        .stroke(Color.blue.opacity(0.45), lineWidth: 1)
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 7))
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        if !filteredFavorites.isEmpty {
-                            sectionHeader("Favorites")
-                            ForEach(filteredFavorites) { channel in
-                                channelRow(channel)
-                            }
-                        }
-
-                        if !filteredRecents.isEmpty {
-                            sectionHeader("Recents")
-                            ForEach(filteredRecents) { channel in
-                                channelRow(channel)
-                            }
-                        }
-
-                        if filteredFavorites.isEmpty && filteredRecents.isEmpty && directPlayableSource == nil {
-                            VStack(spacing: 6) {
-                                Text(trimmedQuery.isEmpty ? "No saved channels yet" : "No matching channels")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.75))
-                                Text("Paste an acestream:// content ID, infohash:…, magnet link, or drop an .acelive file.")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.white.opacity(0.5))
-                                    .multilineTextAlignment(.center)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 20)
-                            .padding(.horizontal, 12)
-                        }
-                    }
-                    .padding(8)
-                }
-                .frame(maxHeight: 270)
-
-                // Footer
-                HStack {
-                    Text(coordinator.engineStateLabel)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(Color(red: 152 / 255, green: 160 / 255, blue: 179 / 255))
-                        .lineLimit(1)
-
-                    Spacer()
-
-                    Button {
-                        coordinator.isPalettePresented = false
-                        coordinator.isSettingsPresented = true
-                    } label: {
-                        Text("↵ Play · ⌘, Settings")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(Color(red: 152 / 255, green: 160 / 255, blue: 179 / 255))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.black.opacity(0.3))
-                .overlay(alignment: .top) {
-                    Divider().overlay(Color.white.opacity(0.08))
-                }
+                resultsList
+                footerRow
             }
             .frame(maxWidth: 460)
             .background(.ultraThinMaterial)
@@ -195,10 +64,180 @@ struct QuickSwitcherView: View {
             .padding(.horizontal, 16)
         }
         .onAppear {
-            isInputFocused = true
+            selectedIndex = 0
+            DispatchQueue.main.async {
+                isInputFocused = true
+            }
+        }
+        .onChange(of: query) { _, _ in
+            selectedIndex = 0
+        }
+        .onChange(of: allFilteredChannels.count) { _, newCount in
+            if newCount == 0 {
+                selectedIndex = 0
+            } else if selectedIndex >= newCount {
+                selectedIndex = newCount - 1
+            }
+        }
+        .onKeyPress(.upArrow) {
+            guard !allFilteredChannels.isEmpty else { return .ignored }
+            selectedIndex = max(0, selectedIndex - 1)
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            guard !allFilteredChannels.isEmpty else { return .ignored }
+            selectedIndex = min(allFilteredChannels.count - 1, selectedIndex + 1)
+            return .handled
         }
         .onExitCommand {
             coordinator.isPalettePresented = false
+        }
+    }
+
+    private var inputRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "command")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.65))
+
+            TextField(
+                "Paste acestream:// link, infohash, magnet, or filter channels…",
+                text: $query
+            )
+            .textFieldStyle(.plain)
+            .font(.system(size: 13))
+            .foregroundStyle(.white)
+            .focused($isInputFocused)
+            .onSubmit {
+                submitQuery()
+            }
+
+            if !trimmedQuery.isEmpty {
+                Button {
+                    submitQuery()
+                } label: {
+                    Text("↵ Play")
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.blue)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                coordinator.isPalettePresented = false
+            } label: {
+                Text("ESC")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 11)
+    }
+
+    private var resultsList: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 6) {
+                if directPlayableSource != nil {
+                    Button {
+                        coordinator.play(rawInput: trimmedQuery)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "play.circle.fill")
+                                .foregroundStyle(Color.blue)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Play Stream Input")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                Text(trimmedQuery)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.65))
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Text("↵")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.6))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 7)
+                        .background(Color.blue.opacity(0.22))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .stroke(Color.blue.opacity(0.45), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if !filteredFavorites.isEmpty {
+                    sectionHeader("Favorites")
+                    ForEach(filteredFavorites) { channel in
+                        channelRow(channel)
+                    }
+                }
+
+                if !filteredRecents.isEmpty {
+                    sectionHeader("Recents")
+                    ForEach(filteredRecents) { channel in
+                        channelRow(channel)
+                    }
+                }
+
+                if filteredFavorites.isEmpty && filteredRecents.isEmpty && directPlayableSource == nil {
+                    VStack(spacing: 6) {
+                        Text(trimmedQuery.isEmpty ? "No saved channels yet" : "No matching channels")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.75))
+                        Text("Paste an acestream:// content ID, infohash:…, magnet link, or drop an .acelive file.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.5))
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 20)
+                    .padding(.horizontal, 12)
+                }
+            }
+            .padding(8)
+        }
+        .frame(maxHeight: 270)
+    }
+
+    private var footerRow: some View {
+        HStack {
+            Text(coordinator.engineStateLabel)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(Color(red: 152 / 255, green: 160 / 255, blue: 179 / 255))
+                .lineLimit(1)
+
+            Spacer()
+
+            Button {
+                coordinator.isPalettePresented = false
+                coordinator.isSettingsPresented = true
+            } label: {
+                Text("↑↓ Navigate · ↵ Play · ⌘, Settings")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Color(red: 152 / 255, green: 160 / 255, blue: 179 / 255))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.black.opacity(0.3))
+        .overlay(alignment: .top) {
+            Divider().overlay(Color.white.opacity(0.08))
         }
     }
 
@@ -213,6 +252,7 @@ struct QuickSwitcherView: View {
 
     private func channelRow(_ channel: ChannelRecord) -> some View {
         let isActive = channel.rawInput == coordinator.activeSourceString && coordinator.uiMode == .playing
+        let isHighlighted = directPlayableSource == nil && channel.id == selectedChannelID
         return HStack(spacing: 8) {
             Button {
                 coordinator.play(channel: channel)
@@ -253,10 +293,19 @@ struct QuickSwitcherView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(isActive ? Color.blue.opacity(0.2) : Color.white.opacity(0.04))
+        .background(
+            isHighlighted
+                ? Color.blue.opacity(0.28)
+                : (isActive ? Color.blue.opacity(0.18) : Color.white.opacity(0.04))
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 7)
-                .stroke(isActive ? Color.blue.opacity(0.4) : Color.clear, lineWidth: 1)
+                .stroke(
+                    isHighlighted
+                        ? Color.blue.opacity(0.7)
+                        : (isActive ? Color.blue.opacity(0.4) : Color.clear),
+                    lineWidth: 1
+                )
         )
         .clipShape(RoundedRectangle(cornerRadius: 7))
     }
@@ -274,12 +323,8 @@ struct QuickSwitcherView: View {
             coordinator.play(rawInput: trimmedQuery)
             return
         }
-        if let firstFav = filteredFavorites.first {
-            coordinator.play(channel: firstFav)
-            return
-        }
-        if let firstRec = filteredRecents.first {
-            coordinator.play(channel: firstRec)
+        if allFilteredChannels.indices.contains(selectedIndex) {
+            coordinator.play(channel: allFilteredChannels[selectedIndex])
             return
         }
         if !trimmedQuery.isEmpty {
