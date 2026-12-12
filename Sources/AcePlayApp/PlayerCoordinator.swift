@@ -1,0 +1,1246 @@
+import AceCore
+import AceEngineRuntime
+import AcePlayer
+import AppKit
+import Foundation
+import Observation
+
+@MainActor
+@Observable
+public final class PlayerCoordinator {
+    public enum UIMode: Equatable {
+        case empty
+        case booting
+        case playing
+        case error
+    }
+
+    public enum EngineLifecycleState: Equatable {
+        case stopped
+        case booting
+        case ready(URL)
+        case rosettaMissing
+        case error(String)
+    }
+
+    public enum BootStepStatus: Equatable {
+        case pending
+        case active
+        case done
+        case failed
+    }
+
+    public struct BootStep: Identifiable, Equatable {
+        public let id: Int
+        public var title: String
+        public var detail: String?
+        public var status: BootStepStatus
+
+        public init(id: Int, title: String, detail: String? = nil, status: BootStepStatus) {
+            self.id = id
+            self.title = title
+            self.detail = detail
+            self.status = status
+        }
+    }
+
+    public enum SettingsTab: String, CaseIterable, Equatable {
+        case engine = "Engine"
+        case playback = "Playback"
+    }
+
+    public static let supportedAspectRatios: [String] = ["auto", "16:9", "4:3"]
+    public static let audioLanguageOptions: [(code: String, label: String)] = [
+        ("en", "English (EN)"),
+        ("es", "Spanish (ES)"),
+        ("fr", "French (FR)"),
+        ("de", "German (DE)"),
+        ("ja", "Japanese (JA)"),
+        ("und", "Original (UND)"),
+    ]
+
+    // MARK: - Owned Services
+
+    public var settings: AppSettings
+    public let channelStore: ChannelStore
+    public let hostView: MPVVideoHostView
+    public let player: MPVPlayerController
+
+    @ObservationIgnored private var engineProvider: (any AceEngineProvider)?
+    @ObservationIgnored private var engineClient: AceEngineClient?
+    @ObservationIgnored private var engineBaseURL: URL?
+    @ObservationIgnored private var activeEngineMode: EngineMode?
+    @ObservationIgnored private var activeSession: AceStreamSession?
+    @ObservationIgnored private var activeSource: AceStreamSource?
+    @ObservationIgnored private var streamGeneration: UInt64 = 0
+    @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var engineBootTask: Task<URL, Error>?
+    @ObservationIgnored private var wakeRecoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var noticeDismissTask: Task<Void, Never>?
+
+    // MARK: - Observable UI State
+
+    public var uiMode: UIMode = .empty
+    public var engineState: EngineLifecycleState = .stopped
+    public var isRosettaMissing: Bool = false
+    public var isInstallingRosetta: Bool = false
+
+    public var activeChannelTitle: String = ""
+    public var activeSourceString: String = ""
+
+    public var bootSteps: [BootStep] = []
+    public var bootProgressText: String = ""
+    public var bootProgressFraction: Double?
+    public var bootLogTail: String = ""
+
+    public var errorTitle: String = ""
+    public var errorMessage: String = ""
+    public var errorIsRosettaMissing: Bool = false
+
+    public var currentStats: AceStreamStats?
+    public var playbackSnapshot: PlaybackSnapshot = PlaybackSnapshot()
+    public var hasActiveSession: Bool = false
+
+    public var favorites: [ChannelRecord] = []
+    public var recents: [ChannelRecord] = []
+
+    public var isPalettePresented: Bool = false {
+        didSet {
+            if isPalettePresented, case .stopped = engineState, settings.engineMode == .bundledVM {
+                warmUpEngineIfNeeded()
+            }
+        }
+    }
+
+    public var isSettingsPresented: Bool = false
+    public var settingsTab: SettingsTab = .engine
+    public var isTrackPopoverOpen: Bool = false
+    public var isFloatOnTop: Bool = false
+    public var transientNotice: String?
+
+    public var isTestingRemote: Bool = false
+    public var remoteTestStatus: String?
+    public var remoteTestSucceeded: Bool = false
+    public var defaultHandlerStatus: String?
+
+    // Callback hooked by AppDelegate for window presentation / fullscreen
+    @ObservationIgnored public var onRequestShowWindow: (() -> Void)?
+    @ObservationIgnored public var onRequestToggleFullscreen: (() -> Void)?
+
+    // MARK: - Init
+
+    public init(
+        settings: AppSettings = AppSettings.load(),
+        channelStore: ChannelStore = ChannelStore()
+    ) {
+        self.settings = settings
+        self.channelStore = channelStore
+        let videoHost = MPVVideoHostView(frame: NSRect(x: 0, y: 0, width: 1024, height: 576))
+        self.hostView = videoHost
+        self.player = MPVPlayerController(hostView: videoHost)
+
+        self.bootSteps = Self.makeInitialBootSteps(for: settings.engineMode)
+        wirePlayerCallbacks()
+    }
+
+    private func wirePlayerCallbacks() {
+        player.onSnapshot = { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.playbackSnapshot = snapshot
+            }
+        }
+        player.onError = { [weak self] message in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.uiMode == .playing {
+                    self.presentError(
+                        title: "Playback Error",
+                        message: message,
+                        isRosetta: false
+                    )
+                } else {
+                    self.showTransientNotice(message)
+                }
+            }
+        }
+    }
+
+    // MARK: - Computed Display Properties
+
+    public var engineBadgeText: String {
+        switch engineState {
+        case .booting:
+            return "Booting…"
+        case .rosettaMissing:
+            return "Rosetta Needed"
+        case .error:
+            return "Engine Error"
+        case .stopped:
+            return "Standby"
+        case .ready(let url):
+            let port = url.port ?? 6878
+            let prefix: String
+            switch settings.engineMode {
+            case .bundledVM:
+                prefix = "VM \(port)"
+            case .remote:
+                prefix = "Remote \(port)"
+            }
+            if let stats = currentStats, uiMode == .playing || uiMode == .booting {
+                return "\(prefix) · \(stats.peers)p"
+            }
+            return prefix
+        }
+    }
+
+    public var engineStateLabel: String {
+        switch engineState {
+        case .stopped:
+            switch settings.engineMode {
+            case .bundledVM:
+                return "Bundled VM · Standby"
+            case .remote(let host, let port):
+                return "Remote Engine · \(host):\(port) · Standby"
+            }
+        case .booting:
+            switch settings.engineMode {
+            case .bundledVM:
+                return "Bundled VM · Booting…"
+            case .remote(let host, let port):
+                return "Connecting to \(host):\(port)…"
+            }
+        case .ready(let url):
+            let endpoint = Self.formatEndpoint(url)
+            let activeText = hasActiveSession ? "\(currentStats?.peers ?? 0) peers" : "0 active"
+            switch settings.engineMode {
+            case .bundledVM:
+                return "Bundled Engine Ready · \(endpoint) · \(activeText)"
+            case .remote:
+                return "Remote Engine Ready · \(endpoint) · \(activeText)"
+            }
+        case .rosettaMissing:
+            return "Rosetta Required for Bundled VM"
+        case .error(let msg):
+            return "Engine Error · \(msg)"
+        }
+    }
+
+    public var engineEndpointSummary: String {
+        if let url = engineBaseURL {
+            let modeLabel = settings.engineMode == .bundledVM ? "bundled-vm" : "remote"
+            let stateText: String
+            switch engineState {
+            case .ready: stateText = "alive"
+            case .booting: stateText = "booting"
+            case .rosettaMissing: stateText = "rosetta-missing"
+            case .stopped: stateText = "stopped"
+            case .error: stateText = "error"
+            }
+            return "\(modeLabel) · \(Self.formatEndpoint(url)) (\(stateText))"
+        }
+        switch settings.engineMode {
+        case .bundledVM:
+            return "bundled-vm · standby"
+        case .remote(let host, let port):
+            return "remote · \(host):\(port)"
+        }
+    }
+
+    public var videoCodecBadgeText: String? {
+        var parts: [String] = []
+        if playbackSnapshot.videoHeight > 0 {
+            if playbackSnapshot.fps >= 48 {
+                parts.append("\(playbackSnapshot.videoHeight)p\(Int(playbackSnapshot.fps.rounded()))")
+            } else {
+                parts.append("\(playbackSnapshot.videoHeight)p")
+            }
+        }
+        if let codec = playbackSnapshot.videoCodec, !codec.isEmpty {
+            parts.append(codec.uppercased())
+        }
+        if !parts.isEmpty {
+            parts.append("VideoToolbox")
+            return parts.joined(separator: " · ")
+        }
+        return nil
+    }
+
+    public var telemetryPillText: String {
+        guard let stats = currentStats else {
+            return "0 peers · ↓ 0.0 MB/s · ↑ 0.0 MB/s"
+        }
+        return "\(stats.peers) peers · ↓ \(Self.formatSpeed(kbPerSec: stats.speedDownKBps)) · ↑ \(Self.formatSpeed(kbPerSec: stats.speedUpKBps))"
+    }
+
+    // MARK: - Startup (F1 + E8)
+
+    public func startUp() {
+        Task { @MainActor in
+            await refreshChannels()
+        }
+
+        if settings.engineMode == .bundledVM && settings.autoStartVM {
+            let status = BundledVMEngineProvider.rosettaStatus()
+            switch status {
+            case .installed:
+                isRosettaMissing = false
+                warmUpEngineIfNeeded()
+            case .notInstalled:
+                isRosettaMissing = true
+                engineState = .rosettaMissing
+            case .unsupported:
+                isRosettaMissing = false
+                engineState = .error("Rosetta Linux VM is unsupported on this Mac. Switch to Remote Engine in Settings.")
+            }
+        }
+    }
+
+    public func warmUpEngineIfNeeded() {
+        if case .ready = engineState { return }
+        if engineBootTask != nil { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = try? await self.ensureEngineRunning(generation: nil)
+        }
+    }
+
+    // MARK: - Rosetta UX (E8)
+
+    public func installRosetta() {
+        guard !isInstallingRosetta else { return }
+        isInstallingRosetta = true
+        showTransientNotice("Installing Rosetta for Linux VM…")
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isInstallingRosetta = false }
+            do {
+                try await BundledVMEngineProvider.installRosetta()
+                self.isRosettaMissing = false
+                self.errorIsRosettaMissing = false
+                self.engineState = .stopped
+                self.showTransientNotice("Rosetta installed — starting Bundled Engine VM")
+                if self.activeSource != nil {
+                    self.retryCurrentStream()
+                } else {
+                    self.uiMode = .empty
+                    self.warmUpEngineIfNeeded()
+                }
+            } catch {
+                self.isRosettaMissing = true
+                self.engineState = .rosettaMissing
+                self.showTransientNotice("Rosetta installation did not complete: \(error.localizedDescription). You can switch to Remote Engine in Settings.")
+            }
+        }
+    }
+
+    public func openRemoteEngineSettings() {
+        settingsTab = .engine
+        isPalettePresented = false
+        isSettingsPresented = true
+    }
+
+    // MARK: - Channel Store
+
+    public func refreshChannels() async {
+        async let favs = channelStore.favorites()
+        async let recs = channelStore.recents()
+        self.favorites = await favs
+        self.recents = await recs
+    }
+
+    public func toggleFavorite(channel: ChannelRecord) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await self.channelStore.toggleFavorite(id: channel.id)
+            await self.refreshChannels()
+        }
+    }
+
+    public func deleteChannel(channel: ChannelRecord) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await self.channelStore.delete(id: channel.id)
+            await self.refreshChannels()
+        }
+    }
+
+    // MARK: - Playback Entry Points (E14)
+
+    public func play(rawInput: String, preferredTitle: String? = nil) {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            showTransientNotice("Clipboard or input is empty")
+            return
+        }
+
+        do {
+            let source = try AceLinkParser.parse(trimmed)
+            let resolvedTitle = preferredTitle ?? Self.deriveTitle(for: source, rawInput: trimmed)
+            startPlayback(source: source, rawInput: trimmed, title: resolvedTitle)
+        } catch {
+            activeSourceString = trimmed
+            activeChannelTitle = preferredTitle ?? "Invalid Stream Link"
+            presentError(
+                title: "Could Not Parse Stream Link",
+                message: error.localizedDescription,
+                isRosetta: false
+            )
+        }
+    }
+
+    public func play(url: URL) {
+        if url.isFileURL {
+            let ext = url.pathExtension.lowercased()
+            guard ext == "acelive" || ext == "torrent" else {
+                presentError(
+                    title: "Unsupported File",
+                    message: "Drop an .acelive transport file or paste an acestream:// link.",
+                    isRosetta: false
+                )
+                return
+            }
+            let title = url.deletingPathExtension().lastPathComponent
+            startPlayback(source: .localFile(url), rawInput: url.path, title: title.isEmpty ? url.lastPathComponent : title)
+        } else {
+            play(rawInput: url.absoluteString)
+        }
+    }
+
+    public func play(channel: ChannelRecord) {
+        startPlayback(source: channel.source, rawInput: channel.rawInput, title: channel.title)
+    }
+
+    public func pasteAndPlayFromClipboard() {
+        let pasteboard = NSPasteboard.general
+        if let fileURLs = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let firstFile = fileURLs.first,
+           firstFile.pathExtension.lowercased() == "acelive" {
+            onRequestShowWindow?()
+            play(url: firstFile)
+            return
+        }
+        if let text = pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            onRequestShowWindow?()
+            play(rawInput: text)
+        } else {
+            showTransientNotice("Clipboard does not contain an Ace Stream link")
+        }
+    }
+
+    public func retryCurrentStream() {
+        guard let source = activeSource else {
+            if !activeSourceString.isEmpty {
+                play(rawInput: activeSourceString, preferredTitle: activeChannelTitle.isEmpty ? nil : activeChannelTitle)
+            }
+            return
+        }
+        startPlayback(
+            source: source,
+            rawInput: activeSourceString,
+            title: activeChannelTitle.isEmpty ? Self.deriveTitle(for: source, rawInput: activeSourceString) : activeChannelTitle
+        )
+    }
+
+    public func cancelCurrentStream() {
+        streamGeneration &+= 1
+        streamTask?.cancel()
+        streamTask = nil
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = nil
+
+        player.stop()
+        isTrackPopoverOpen = false
+
+        let oldSession = activeSession
+        let oldClient = engineClient
+        activeSession = nil
+        hasActiveSession = false
+        currentStats = nil
+
+        if let oldSession, let oldClient {
+            Task.detached {
+                await oldClient.stopStream(commandURL: oldSession.commandURL)
+            }
+        }
+
+        uiMode = .empty
+    }
+
+    // MARK: - Generation-Guarded Stream Start & Polling (E14)
+
+    private func startPlayback(source: AceStreamSource, rawInput: String, title: String) {
+        onRequestShowWindow?()
+
+        // 1. Increment generation, cancel prior tasks, clear stale playback
+        streamGeneration &+= 1
+        let myGen = streamGeneration
+
+        streamTask?.cancel()
+        streamTask = nil
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = nil
+
+        player.stop()
+        isPalettePresented = false
+        isSettingsPresented = false
+        isTrackPopoverOpen = false
+
+        let oldSession = activeSession
+        let oldClient = engineClient
+        activeSession = nil
+        hasActiveSession = false
+        currentStats = nil
+
+        activeSource = source
+        activeSourceString = rawInput
+        activeChannelTitle = title
+        errorIsRosettaMissing = false
+
+        bootSteps = Self.makeInitialBootSteps(for: settings.engineMode)
+        bootProgressText = "Preparing engine…"
+        bootProgressFraction = nil
+        uiMode = .booting
+
+        // 2. Fire-and-forget stopStream(oldSession.commandURL) FIRST (slots-manager limit)
+        if let oldSession, let oldClient {
+            Task.detached(priority: .userInitiated) {
+                await oldClient.stopStream(commandURL: oldSession.commandURL)
+            }
+        }
+
+        streamTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runStreamPipeline(
+                generation: myGen,
+                source: source,
+                rawInput: rawInput,
+                title: title
+            )
+        }
+    }
+
+    private func runStreamPipeline(
+        generation myGen: UInt64,
+        source: AceStreamSource,
+        rawInput: String,
+        title: String
+    ) async {
+        do {
+            // 3. Ensure engine is started
+            updateBootStep(index: 0, status: .active, detail: settings.engineMode == .bundledVM ? "Starting bundled microVM…" : "Connecting…")
+            let (client, baseURL) = try await ensureEngineRunning(generation: myGen)
+            guard myGen == streamGeneration, !Task.isCancelled else { return }
+
+            let endpoint = Self.formatEndpoint(baseURL)
+            updateBootStep(
+                index: 0,
+                title: settings.engineMode == .bundledVM ? "Engine VM ready" : "Remote Engine ready",
+                status: .done,
+                detail: endpoint
+            )
+            updateBootStep(index: 1, status: .active, detail: "Requesting stream session…")
+            bootProgressText = "Connecting to P2P swarm…"
+
+            // 4. Generate fresh pid & startStream
+            let pid = UUID().uuidString
+            let session: AceStreamSession
+            switch source {
+            case .localFile(let fileURL):
+                let data = try Data(contentsOf: fileURL)
+                session = try await client.startStream(
+                    transportFileData: data,
+                    filename: fileURL.lastPathComponent,
+                    pid: pid
+                )
+            default:
+                session = try await client.startStream(source: source, pid: pid)
+            }
+
+            guard myGen == streamGeneration, !Task.isCancelled else {
+                Task.detached {
+                    await client.stopStream(commandURL: session.commandURL)
+                }
+                return
+            }
+
+            activeSession = session
+            hasActiveSession = true
+
+            // 5. Poll fetchStats(statURL:) every 1 s, waiting for status == .dl before player.load
+            var hasStartedPlayback = false
+            var consecutivePollFailures = 0
+
+            while !Task.isCancelled && myGen == streamGeneration {
+                do {
+                    let stats = try await client.fetchStats(statURL: session.statURL)
+                    guard myGen == streamGeneration, !Task.isCancelled else { return }
+
+                    consecutivePollFailures = 0
+                    currentStats = stats
+
+                    if !hasStartedPlayback {
+                        let downStr = Self.formatSpeed(kbPerSec: stats.speedDownKBps)
+                        if stats.peers > 0 || stats.status == .dl {
+                            updateBootStep(
+                                index: 1,
+                                title: "Connected to P2P swarm (\(stats.peers) peers)",
+                                status: .done,
+                                detail: nil
+                            )
+                        } else {
+                            updateBootStep(
+                                index: 1,
+                                title: "Connecting to P2P swarm (\(stats.peers) peers)",
+                                status: .active,
+                                detail: "Searching peers…"
+                            )
+                        }
+
+                        if stats.status == .dl {
+                            updateBootStep(
+                                index: 2,
+                                title: "Pre-buffering complete",
+                                status: .done,
+                                detail: downStr
+                            )
+                            bootProgressFraction = 1.0
+                            bootProgressText = "Ready · \(downStr)"
+
+                            // 6. Wait until stats.status == .dl BEFORE calling player.load!
+                            player.setOptions(
+                                deinterlace: settings.deinterlace,
+                                audioLang: settings.defaultAudioLang,
+                                aspectRatio: playbackSnapshot.aspectRatio
+                            )
+                            player.load(url: session.playbackURL)
+                            uiMode = .playing
+                            hasStartedPlayback = true
+
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                try? await self.channelStore.recordPlay(
+                                    title: title,
+                                    source: source,
+                                    rawInput: rawInput
+                                )
+                                await self.refreshChannels()
+                            }
+                        } else {
+                            let pct = max(0, min(100, stats.progress))
+                            bootProgressFraction = pct > 0 ? Double(pct) / 100.0 : nil
+                            let detail = pct > 0 ? "\(pct)% · ↓ \(downStr)" : "↓ \(downStr)"
+                            updateBootStep(
+                                index: 2,
+                                title: "Pre-buffering stream…",
+                                status: .active,
+                                detail: detail
+                            )
+                            bootProgressText = "Pre-buffering… \(detail)"
+                        }
+                    }
+                } catch AceEngineError.staleSession {
+                    // Per E14: staleSession ends the session silently without surfacing as a user error
+                    return
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard myGen == streamGeneration, !Task.isCancelled else { return }
+                    consecutivePollFailures += 1
+                    if !hasStartedPlayback && consecutivePollFailures >= 5 {
+                        throw error
+                    }
+                }
+
+                try await Task.sleep(for: .seconds(1))
+            }
+        } catch is CancellationError {
+            return
+        } catch AceEngineError.staleSession {
+            return
+        } catch {
+            guard myGen == streamGeneration, !Task.isCancelled else { return }
+            handleStreamError(error)
+        }
+    }
+
+    private func handleStreamError(_ error: Error) {
+        if let providerError = error as? EngineProviderError {
+            switch providerError {
+            case .rosettaNotInstalled:
+                isRosettaMissing = true
+                engineState = .rosettaMissing
+                presentError(
+                    title: "Rosetta Required",
+                    message: "AcePlay needs Apple Rosetta to run the bundled x86_64 Ace Stream engine inside the Linux microVM. Click Install Rosetta below, or switch to a Remote Engine.",
+                    isRosetta: true
+                )
+                return
+            case .rosettaUnsupported:
+                engineState = .error("Rosetta unsupported")
+                presentError(
+                    title: "Bundled VM Unsupported",
+                    message: "This Mac does not support Rosetta Linux virtualization. Switch to Remote Engine mode in Settings.",
+                    isRosetta: false
+                )
+                return
+            case .bootTimeout(let tail):
+                if !tail.isEmpty {
+                    bootLogTail = tail
+                }
+                engineState = .error("VM boot timed out")
+                presentError(
+                    title: "Engine VM Boot Timed Out",
+                    message: "The bundled engine microVM did not become healthy in time. Inspect the serial log or restart the VM.",
+                    isRosetta: false
+                )
+                return
+            case .assetsMissing(let detail):
+                engineState = .error("VM assets missing")
+                presentError(
+                    title: "Bundled VM Assets Missing",
+                    message: detail.isEmpty ? "The VM kernel and initramfs were not found. Build VM assets or switch to Remote Engine." : detail,
+                    isRosetta: false
+                )
+                return
+            case .healthCheckFailed(let detail):
+                engineState = .error("Health check failed")
+                presentError(
+                    title: "Engine Health Check Failed",
+                    message: detail,
+                    isRosetta: false
+                )
+                return
+            case .invalidRemoteHost(let detail):
+                engineState = .error("Invalid remote host")
+                presentError(
+                    title: "Invalid Remote Engine Host",
+                    message: detail,
+                    isRosetta: false
+                )
+                return
+            case .bridgeFailed(let detail):
+                engineState = .error("Bridge failed")
+                presentError(
+                    title: "Local Engine Bridge Failed",
+                    message: detail,
+                    isRosetta: false
+                )
+                return
+            }
+        }
+
+        presentError(
+            title: "Stream Unavailable",
+            message: error.localizedDescription,
+            isRosetta: false
+        )
+    }
+
+    private func presentError(title: String, message: String, isRosetta: Bool) {
+        errorTitle = title
+        errorMessage = message
+        errorIsRosettaMissing = isRosetta
+        uiMode = .error
+    }
+
+    // MARK: - Engine Lifecycle
+
+    private func ensureEngineRunning(generation: UInt64?) async throws -> (AceEngineClient, URL) {
+        if let existingClient = engineClient,
+           let existingURL = engineBaseURL,
+           activeEngineMode == settings.engineMode,
+           case .ready = engineState {
+            return (existingClient, existingURL)
+        }
+
+        if let existingBoot = engineBootTask, activeEngineMode == settings.engineMode {
+            let url = try await existingBoot.value
+            let client = engineClient ?? AceEngineClient(baseURL: url)
+            engineClient = client
+            return (client, url)
+        }
+
+        // Stop any previous provider if engine mode changed
+        if let oldProvider = engineProvider, activeEngineMode != settings.engineMode {
+            engineBootTask?.cancel()
+            engineBootTask = nil
+            await oldProvider.stop()
+            engineProvider = nil
+            engineClient = nil
+            engineBaseURL = nil
+        }
+
+        let mode = settings.engineMode
+        if case .bundledVM = mode {
+            let rosetta = BundledVMEngineProvider.rosettaStatus()
+            if rosetta == .notInstalled {
+                isRosettaMissing = true
+                engineState = .rosettaMissing
+                throw EngineProviderError.rosettaNotInstalled
+            } else if rosetta == .unsupported {
+                engineState = .error("Rosetta unsupported")
+                throw EngineProviderError.rosettaUnsupported
+            }
+            isRosettaMissing = false
+        }
+
+        let provider = makeProvider(for: mode)
+        engineProvider = provider
+        activeEngineMode = mode
+        engineState = .booting
+
+        let bootTask = Task<URL, Error> { @MainActor [weak self] in
+            let url = try await provider.start { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if !progress.logTail.isEmpty {
+                        self.bootLogTail = progress.logTail
+                    }
+                    if self.uiMode == .booting {
+                        self.bootProgressText = progress.detail.isEmpty ? progress.step : "\(progress.step): \(progress.detail)"
+                        self.updateBootStep(index: 0, title: progress.step, status: .active, detail: progress.detail)
+                    }
+                }
+            }
+            return url
+        }
+
+        engineBootTask = bootTask
+
+        do {
+            let url = try await bootTask.value
+            engineBootTask = nil
+            let client = AceEngineClient(baseURL: url)
+            engineBaseURL = url
+            engineClient = client
+            engineState = .ready(url)
+            if let generation, generation != streamGeneration {
+                throw CancellationError()
+            }
+            return (client, url)
+        } catch {
+            engineBootTask = nil
+            if let providerError = error as? EngineProviderError, providerError == .rosettaNotInstalled {
+                isRosettaMissing = true
+                engineState = .rosettaMissing
+            } else if !(error is CancellationError) {
+                engineState = .error(error.localizedDescription)
+            }
+            throw error
+        }
+    }
+
+    private func makeProvider(for mode: EngineMode) -> any AceEngineProvider {
+        switch mode {
+        case .bundledVM:
+            return BundledVMEngineProvider(assetsDirectory: Self.resolveVMAssetsDirectory())
+        case .remote(let host, let port):
+            return RemoteEngineProvider(host: host, port: port)
+        }
+    }
+
+    public static func resolveVMAssetsDirectory() -> URL {
+        let fm = FileManager.default
+        if let bundleVM = Bundle.main.resourceURL?.appendingPathComponent("VM", isDirectory: true) {
+            let imageURL = bundleVM.appendingPathComponent("Image")
+            if fm.fileExists(atPath: imageURL.path) {
+                return bundleVM
+            }
+        }
+
+        let cwdDevVM = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+            .appendingPathComponent("build/vm-assets", isDirectory: true)
+        if fm.fileExists(atPath: cwdDevVM.appendingPathComponent("Image").path) {
+            return cwdDevVM
+        }
+
+        // Walk up from executable path to find dev build/vm-assets (useful under `swift run`)
+        var cursor = Bundle.main.executableURL?.deletingLastPathComponent()
+        for _ in 0..<6 {
+            guard let dir = cursor else { break }
+            let candidate = dir.appendingPathComponent("build/vm-assets", isDirectory: true)
+            if fm.fileExists(atPath: candidate.appendingPathComponent("Image").path) {
+                return candidate
+            }
+            cursor = dir.deletingLastPathComponent()
+        }
+
+        // Default to Bundle resource path when bundled, else cwd dev path
+        if let bundleVM = Bundle.main.resourceURL?.appendingPathComponent("VM", isDirectory: true),
+           Bundle.main.bundlePath.hasSuffix(".app") {
+            return bundleVM
+        }
+        return cwdDevVM
+    }
+
+    public func restartEngine(retryStreamAfter: Bool = false) {
+        let shouldRetry = retryStreamAfter && activeSource != nil
+        streamGeneration &+= 1
+        streamTask?.cancel()
+        streamTask = nil
+        engineBootTask?.cancel()
+        engineBootTask = nil
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = nil
+
+        player.stop()
+        let oldSession = activeSession
+        let oldClient = engineClient
+        let oldProvider = engineProvider
+
+        activeSession = nil
+        hasActiveSession = false
+        currentStats = nil
+        engineClient = nil
+        engineBaseURL = nil
+        engineProvider = nil
+        engineState = .booting
+
+        showTransientNotice("Restarting Engine…")
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let oldSession, let oldClient {
+                await Self.withTimeout(seconds: 0.5) {
+                    await oldClient.stopStream(commandURL: oldSession.commandURL)
+                }
+            }
+            if let oldProvider {
+                await Self.withTimeout(seconds: 2.0) {
+                    await oldProvider.stop()
+                }
+            }
+            self.engineState = .stopped
+            if shouldRetry {
+                self.retryCurrentStream()
+            } else {
+                self.warmUpEngineIfNeeded()
+            }
+        }
+    }
+
+    // MARK: - Sleep / Wake Recovery (E11)
+
+    public func handleSystemWake() {
+        wakeRecoveryTask?.cancel()
+        let currentGen = streamGeneration
+
+        wakeRecoveryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let client = self.engineClient else { return }
+
+            // Check engine health first
+            do {
+                _ = try await client.version()
+            } catch {
+                guard currentGen == self.streamGeneration, !Task.isCancelled else { return }
+                self.showTransientNotice("Engine unresponsive after wake — restarting…")
+                self.restartEngine(retryStreamAfter: self.activeSession != nil)
+                return
+            }
+
+            // If a stream is active, verify stats advance within 10s
+            guard self.uiMode == .playing, let session = self.activeSession else { return }
+            let baselineBytes = self.currentStats?.downloadedBytes ?? -1
+            let deadline = Date().addingTimeInterval(10.0)
+
+            while Date() < deadline {
+                guard currentGen == self.streamGeneration, !Task.isCancelled else { return }
+                do {
+                    let stats = try await client.fetchStats(statURL: session.statURL)
+                    self.currentStats = stats
+                    if stats.status == .dl && (stats.downloadedBytes > baselineBytes || stats.speedDownKBps > 0) {
+                        return
+                    }
+                } catch AceEngineError.staleSession {
+                    break
+                } catch {
+                    // Keep checking until 10s stall threshold
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+
+            guard currentGen == self.streamGeneration, !Task.isCancelled else { return }
+            self.showTransientNotice("Stream stalled after wake — recovering…")
+            self.retryCurrentStream()
+        }
+    }
+
+    // MARK: - Open in VLC (E26)
+
+    public func openActiveStreamInVLC() {
+        guard let session = activeSession else {
+            showTransientNotice("No active stream to hand off to VLC")
+            return
+        }
+
+        // Stop mpv FIRST before handing off to VLC
+        player.stop()
+        isTrackPopoverOpen = false
+
+        do {
+            try ExternalPlayerLauncher.openInVLC(url: session.playbackURL)
+            showTransientNotice("Opened in VLC — keep AcePlay open while watching")
+        } catch {
+            showTransientNotice(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Playback Controls
+
+    public func togglePlayPause() {
+        guard uiMode == .playing else { return }
+        player.setPaused(!playbackSnapshot.isPaused)
+    }
+
+    public func seekBack10s() {
+        guard uiMode == .playing else { return }
+        player.seek(relativeSeconds: -10)
+    }
+
+    public func snapToLive() {
+        guard uiMode == .playing else { return }
+        // Seek forward to live edge in mpv demuxer cache
+        player.seek(relativeSeconds: 600)
+        if playbackSnapshot.isPaused {
+            player.setPaused(false)
+        }
+    }
+
+    public func setVolume(_ volume: Double) {
+        let clamped = max(0, min(100, volume))
+        player.setVolume(clamped, muted: clamped == 0 ? true : playbackSnapshot.isMuted)
+    }
+
+    public func toggleMute() {
+        player.setVolume(playbackSnapshot.volume, muted: !playbackSnapshot.isMuted)
+    }
+
+    public func selectAudioTrack(id: Int?) {
+        player.selectTrack(type: .audio, id: id)
+        isTrackPopoverOpen = false
+    }
+
+    public func selectSubtitleTrack(id: Int?) {
+        player.selectTrack(type: .subtitle, id: id)
+        isTrackPopoverOpen = false
+    }
+
+    public func cycleAspectRatio() {
+        let list = Self.supportedAspectRatios
+        let currentIndex = list.firstIndex(of: playbackSnapshot.aspectRatio) ?? 0
+        let next = list[(currentIndex + 1) % list.count]
+        setAspectRatio(next)
+    }
+
+    public func setAspectRatio(_ ratio: String) {
+        player.setOptions(
+            deinterlace: settings.deinterlace,
+            audioLang: settings.defaultAudioLang,
+            aspectRatio: ratio
+        )
+    }
+
+    public func toggleFloatOnTop() {
+        isFloatOnTop.toggle()
+        showTransientNotice(isFloatOnTop ? "Pinned above other windows" : "Float on Top disabled")
+    }
+
+    public func toggleFullscreen() {
+        onRequestToggleFullscreen?()
+    }
+
+    // MARK: - Settings & URL Handler (S5, E27, E28)
+
+    public func saveSettings(_ updated: AppSettings, restartEngineIfModeChanged: Bool = true) {
+        let modeChanged = updated.engineMode != settings.engineMode
+        settings = updated
+        do {
+            try settings.save()
+        } catch {
+            showTransientNotice("Could not persist settings: \(error.localizedDescription)")
+        }
+
+        player.setOptions(
+            deinterlace: settings.deinterlace,
+            audioLang: settings.defaultAudioLang,
+            aspectRatio: playbackSnapshot.aspectRatio
+        )
+
+        if modeChanged && restartEngineIfModeChanged {
+            restartEngine(retryStreamAfter: activeSource != nil && uiMode == .playing)
+        }
+    }
+
+    public func testRemoteEngine(host rawHost: String, port: UInt16) {
+        isTestingRemote = true
+        remoteTestStatus = nil
+        remoteTestSucceeded = false
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isTestingRemote = false }
+
+            do {
+                let validHost = try AceLinkParser.validateRemoteHost(rawHost)
+                let provider = RemoteEngineProvider(host: validHost, port: port)
+                let baseURL = try await provider.start(onProgress: nil)
+                let client = AceEngineClient(baseURL: baseURL)
+                let ver = try await client.version()
+                self.remoteTestSucceeded = true
+                self.remoteTestStatus = "OK · v\(ver.version)"
+            } catch {
+                self.remoteTestSucceeded = false
+                self.remoteTestStatus = error.localizedDescription
+            }
+        }
+    }
+
+    public func setAsDefaultAcestreamHandler() {
+        defaultHandlerStatus = nil
+        let appURL = Bundle.main.bundleURL
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await NSWorkspace.shared.setDefaultApplication(
+                    at: appURL,
+                    toOpenURLsWithScheme: "acestream"
+                )
+                self.defaultHandlerStatus = "AcePlay is now the default handler for acestream://"
+            } catch {
+                self.defaultHandlerStatus = "Could not set default handler: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - Clean Termination (E22)
+
+    public func shutdownForTermination() async {
+        streamGeneration &+= 1
+        streamTask?.cancel()
+        streamTask = nil
+        engineBootTask?.cancel()
+        engineBootTask = nil
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = nil
+
+        let sessionToStop = activeSession
+        let clientToStop = engineClient
+        let providerToStop = engineProvider
+        let playerRef = player
+
+        activeSession = nil
+        hasActiveSession = false
+
+        // 1. Stop active stream (500 ms budget)
+        if let sessionToStop, let clientToStop {
+            await Self.withTimeout(seconds: 0.5) {
+                await clientToStop.stopStream(commandURL: sessionToStop.commandURL)
+            }
+        }
+
+        // 2. player.shutdownSync(timeoutSeconds: 2.0) off the main thread
+        await Task.detached(priority: .userInitiated) {
+            playerRef.shutdownSync(timeoutSeconds: 2.0)
+        }.value
+
+        // 3. await engine.stop() (2 s budget)
+        if let providerToStop {
+            await Self.withTimeout(seconds: 2.0) {
+                await providerToStop.stop()
+            }
+        }
+    }
+
+    // MARK: - Transient Banner
+
+    public func showTransientNotice(_ message: String) {
+        transientNotice = message
+        noticeDismissTask?.cancel()
+        noticeDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            if self?.transientNotice == message {
+                self?.transientNotice = nil
+            }
+        }
+    }
+
+    public func dismissTransientNotice() {
+        noticeDismissTask?.cancel()
+        transientNotice = nil
+    }
+
+    // MARK: - Helpers
+
+    private func updateBootStep(index: Int, title: String? = nil, status: BootStepStatus, detail: String?) {
+        guard bootSteps.indices.contains(index) else { return }
+        if let title {
+            bootSteps[index].title = title
+        }
+        bootSteps[index].status = status
+        bootSteps[index].detail = detail
+    }
+
+    private static func makeInitialBootSteps(for mode: EngineMode) -> [BootStep] {
+        let step1Title = mode == .bundledVM ? "Engine VM ready" : "Remote Engine ready"
+        return [
+            BootStep(id: 0, title: step1Title, status: .active),
+            BootStep(id: 1, title: "Connect to P2P swarm", status: .pending),
+            BootStep(id: 2, title: "Pre-buffer stream", status: .pending),
+        ]
+    }
+
+    private static func deriveTitle(for source: AceStreamSource, rawInput: String) -> String {
+        switch source {
+        case .contentID(let id):
+            return "Stream \(id.prefix(8))…"
+        case .infohash(let hash):
+            return "Infohash \(hash.prefix(8))…"
+        case .transportURL(let url):
+            let name = url.deletingPathExtension().lastPathComponent
+            return name.isEmpty ? (url.host ?? "Transport Stream") : name
+        case .magnet(let magnet):
+            if let comps = URLComponents(string: magnet),
+               let dn = comps.queryItems?.first(where: { $0.name == "dn" })?.value,
+               !dn.isEmpty {
+                return dn
+            }
+            return "Magnet Stream"
+        case .localFile(let fileURL):
+            let name = fileURL.deletingPathExtension().lastPathComponent
+            return name.isEmpty ? fileURL.lastPathComponent : name
+        }
+    }
+
+    public static func formatSpeed(kbPerSec: Int) -> String {
+        if kbPerSec >= 1024 {
+            let mb = Double(kbPerSec) / 1024.0
+            return String(format: "%.1f MB/s", mb)
+        }
+        return "\(max(0, kbPerSec)) KB/s"
+    }
+
+    private static func formatEndpoint(_ url: URL) -> String {
+        let host = url.host ?? "127.0.0.1"
+        if let port = url.port {
+            return "\(host):\(port)"
+        }
+        return host
+    }
+
+    private static func withTimeout(seconds: Double, operation: @escaping @Sendable () async -> Void) async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                await operation()
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(seconds))
+            }
+            await group.next()
+            group.cancelAll()
+        }
+    }
+}
