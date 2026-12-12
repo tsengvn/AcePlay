@@ -330,4 +330,290 @@ struct VsockTCPBridgeTests {
         let resp = String(data: RawTCPClient.readAll(fd: clientFD), encoding: .utf8) ?? ""
         #expect(resp.hasPrefix("HTTP/1.1 502 Bad Gateway"))
     }
+
+    // MARK: - Adversarial Trickled Headers, Case-Insensitive CSRF, Concurrency & Idle Teardown (E6, E25, S9)
+
+    private static func sendTrickled(fd: Int32, data: Data, chunkPattern: [Int] = [1, 2, 3, 1, 3, 2], delayUsecs: useconds_t = 2_000) throws {
+        var offset = 0
+        var patternIndex = 0
+        while offset < data.count {
+            let chunkLen = min(chunkPattern[patternIndex % chunkPattern.count], data.count - offset)
+            let chunk = data.subdata(in: offset..<(offset + chunkLen))
+            try RawTCPClient.sendAll(fd: fd, chunk)
+            offset += chunkLen
+            patternIndex += 1
+            if offset < data.count {
+                usleep(delayUsecs)
+            }
+        }
+    }
+
+    @Test("Accepts trickled 1-3 byte fragmented HTTP headers and rejects trickled CSRF payloads (E25)")
+    func handlesTrickledFragmentedHTTPHeaders() throws {
+        let receivedRequests = LockedList<Data>()
+        let goldenBody = #"{"result": {"platform": "linux", "version": "3.2.11", "code": 3021100}, "error": null}"#
+
+        let bridge = try VsockTCPBridge {
+            let (bridgeEnd, serverEnd) = try RawTCPClient.makeSocketPair()
+            let t = Thread {
+                defer { _ = Darwin.close(serverEnd) }
+                let incoming = RawTCPClient.readAll(fd: serverEnd)
+                receivedRequests.append(incoming)
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(goldenBody.utf8.count)\r\nConnection: close\r\n\r\n\(goldenBody)"
+                try? RawTCPClient.sendAll(fd: serverEnd, Data(resp.utf8))
+                _ = Darwin.shutdown(serverEnd, SHUT_WR)
+            }
+            t.start()
+            return bridgeEnd
+        }
+        bridge.startAccepting()
+        defer { bridge.stop() }
+
+        let port = bridge.localPort
+
+        // 1. Trickled GET request (1-3 bytes at a time across separate write/usleep bursts)
+        let getRequest = "GET /webui/api/service HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n"
+        do {
+            let clientFD = try RawTCPClient.connect(port: port)
+            defer { _ = Darwin.close(clientFD) }
+            try Self.sendTrickled(fd: clientFD, data: Data(getRequest.utf8))
+            _ = Darwin.shutdown(clientFD, SHUT_WR)
+
+            let resp = String(data: RawTCPClient.readAll(fd: clientFD), encoding: .utf8) ?? ""
+            #expect(resp.hasPrefix("HTTP/1.1 200 OK"), "Bridge rejected valid trickled GET headers: \(resp)")
+            #expect(resp.contains("\"version\": \"3.2.11\""))
+        }
+
+        // 2. Trickled POST request spanning header terminator + body bytes
+        let postBody = "ACELIVE_PAYLOAD!"
+        let postRequest = "POST /ace/getstream?format=json&pid=trickle HTTP/1.1\r\nhost: localhost:\(port)\r\nORIGIN: null\r\nContent-Length: \(postBody.utf8.count)\r\n\r\n\(postBody)"
+        do {
+            let clientFD = try RawTCPClient.connect(port: port)
+            defer { _ = Darwin.close(clientFD) }
+            try Self.sendTrickled(fd: clientFD, data: Data(postRequest.utf8))
+            _ = Darwin.shutdown(clientFD, SHUT_WR)
+
+            let resp = String(data: RawTCPClient.readAll(fd: clientFD), encoding: .utf8) ?? ""
+            #expect(resp.hasPrefix("HTTP/1.1 200 OK"), "Bridge rejected valid trickled POST headers: \(resp)")
+        }
+
+        // Verify upstream received both exact requests verbatim
+        let recorded = receivedRequests.snapshot()
+        #expect(recorded.count == 2)
+        #expect(String(data: recorded[0], encoding: .utf8) == getRequest)
+        #expect(String(data: recorded[1], encoding: .utf8) == postRequest)
+
+        // 3. Trickled CSRF requests must still be blocked with 403 without touching upstream
+        let trickledForbidden = [
+            "GET /webui/api/service HTTP/1.1\r\nHost: evil.com:6878\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nORIGIN: https://evil.com\r\n\r\n",
+        ]
+        for badReq in trickledForbidden {
+            let clientFD = try RawTCPClient.connect(port: port)
+            defer { _ = Darwin.close(clientFD) }
+            try Self.sendTrickled(fd: clientFD, data: Data(badReq.utf8), chunkPattern: [1, 2, 1, 3], delayUsecs: 1_500)
+            let resp = String(data: RawTCPClient.readAll(fd: clientFD), encoding: .utf8) ?? ""
+            #expect(resp.hasPrefix("HTTP/1.1 403 Forbidden"), "Expected 403 for trickled CSRF request, got: \(resp)")
+        }
+
+        #expect(receivedRequests.snapshot().count == 2)
+    }
+
+    @Test("Enforces case-insensitive host:/ORIGIN: policy and fails closed on oversized/mixed CSRF headers (E25)")
+    func enforcesCaseInsensitiveCSRFAndOversizedHeaders() throws {
+        let upstreamCalls = AtomicCounter()
+        let bridge = try VsockTCPBridge {
+            upstreamCalls.increment()
+            let (bridgeEnd, serverEnd) = try RawTCPClient.makeSocketPair()
+            let t = Thread {
+                defer { _ = Darwin.close(serverEnd) }
+                var buf = [UInt8](repeating: 0, count: 4096)
+                _ = Darwin.read(serverEnd, &buf, buf.count)
+                let ok = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".utf8)
+                try? RawTCPClient.sendAll(fd: serverEnd, ok)
+                _ = Darwin.shutdown(serverEnd, SHUT_WR)
+            }
+            t.start()
+            return bridgeEnd
+        }
+        bridge.startAccepting()
+        defer { bridge.stop() }
+
+        let port = bridge.localPort
+
+        // Case-insensitive valid host:/ORIGIN: combinations
+        let allowed = [
+            "GET /webui/api/service HTTP/1.1\r\nhost: 127.0.0.1:\(port)\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nHOST: LOCALHOST:\(port)\r\nORIGIN: null\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nHoSt: 127.0.0.1:\(port)\r\noRiGiN: NuLl\r\n\r\n",
+        ]
+        for req in allowed {
+            let fd = try RawTCPClient.connect(port: port)
+            defer { _ = Darwin.close(fd) }
+            try RawTCPClient.sendAll(fd: fd, Data(req.utf8))
+            let resp = String(data: RawTCPClient.readAll(fd: fd), encoding: .utf8) ?? ""
+            #expect(resp.hasPrefix("HTTP/1.1 200 OK"), "Expected 200 for allowed request: \(req), got: \(resp)")
+        }
+        #expect(upstreamCalls.value() == allowed.count)
+
+        // Case-insensitive blocked combinations + spoofed Host: evil.com:6878 + oversized header
+        let oversizedPadding = String(repeating: "X-Pad: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n", count: 400)
+        let blocked = [
+            "GET /webui/api/service HTTP/1.1\r\nUser-Agent: no-host\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nhost: evil.com:6878\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nhost: 127.0.0.1:\(port)\r\nORIGIN: https://evil.com\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nOrigin: null\r\nORIGIN: https://evil.com\r\n\r\n",
+            "GET /webui/api/service HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(oversizedPadding)\r\n",
+        ]
+        for req in blocked {
+            let fd = try RawTCPClient.connect(port: port)
+            defer { _ = Darwin.close(fd) }
+            try RawTCPClient.sendAll(fd: fd, Data(req.utf8))
+            let resp = String(data: RawTCPClient.readAll(fd: fd), encoding: .utf8) ?? ""
+            #expect(resp.hasPrefix("HTTP/1.1 403 Forbidden"), "Expected 403 for blocked request, got: \(resp)")
+        }
+        // Upstream must not have been invoked for any blocked request
+        #expect(upstreamCalls.value() == allowed.count)
+    }
+
+    @Test("Handles simultaneous concurrent connections while surviving abrupt mid-stream SIGPIPE closes (E6, S9)")
+    func handlesConcurrentConnectionsAndMidStreamSIGPIPE() throws {
+        let bridge = try VsockTCPBridge {
+            let (bridgeEnd, serverEnd) = try RawTCPClient.makeSocketPair()
+            let t = Thread {
+                defer { _ = Darwin.close(serverEnd) }
+                var reqBuf = [UInt8](repeating: 0, count: 4096)
+                let n = Darwin.read(serverEnd, &reqBuf, reqBuf.count)
+                guard n > 0 else { return }
+                let reqText = String(decoding: reqBuf[0..<n], as: UTF8.self)
+
+                if reqText.contains("/abrupt/") {
+                    let hdr = Data("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\n\r\n".utf8)
+                    try? RawTCPClient.sendAll(fd: serverEnd, hdr)
+                    let chunk = Data(repeating: 0x47, count: 32 * 1024)
+                    for _ in 0..<32 {
+                        do {
+                            try RawTCPClient.sendAll(fd: serverEnd, chunk)
+                        } catch {
+                            break
+                        }
+                    }
+                } else if let range = reqText.range(of: "/healthy/"),
+                          let end = reqText[range.upperBound...].firstIndex(of: " ")
+                {
+                    let tag = String(reqText[range.upperBound..<end])
+                    let body = String(repeating: "TAG[\(tag)]", count: 8192)
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                    try? RawTCPClient.sendAll(fd: serverEnd, Data(resp.utf8))
+                    _ = Darwin.shutdown(serverEnd, SHUT_WR)
+                }
+            }
+            t.start()
+            return bridgeEnd
+        }
+        bridge.startAccepting()
+        defer { bridge.stop() }
+
+        let port = bridge.localPort
+        let group = DispatchGroup()
+        let failures = LockedList<String>()
+
+        // 6 concurrent abrupt-close clients triggering SIGPIPE mid-stream
+        for idx in 0..<6 {
+            group.enter()
+            let t = Thread {
+                defer { group.leave() }
+                do {
+                    let fd = try RawTCPClient.connect(port: port)
+                    let req = "GET /abrupt/\(idx) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n"
+                    try RawTCPClient.sendAll(fd: fd, Data(req.utf8))
+                    var firstByte: UInt8 = 0
+                    let r = Darwin.read(fd, &firstByte, 1)
+                    if r != 1 {
+                        failures.append("abrupt-\(idx): expected 1 byte, read \(r)")
+                    }
+                    _ = Darwin.close(fd)
+                } catch {
+                    failures.append("abrupt-\(idx): \(error)")
+                }
+            }
+            t.start()
+        }
+
+        // 6 concurrent healthy clients transferring large tagged payloads simultaneously
+        for idx in 0..<6 {
+            group.enter()
+            let t = Thread {
+                defer { group.leave() }
+                do {
+                    let fd = try RawTCPClient.connect(port: port)
+                    defer { _ = Darwin.close(fd) }
+                    let tag = "client-\(idx)"
+                    let req = "GET /healthy/\(tag) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n"
+                    try RawTCPClient.sendAll(fd: fd, Data(req.utf8))
+                    let respData = RawTCPClient.readAll(fd: fd)
+                    let expectedBody = String(repeating: "TAG[\(tag)]", count: 8192)
+                    let expected = "HTTP/1.1 200 OK\r\nContent-Length: \(expectedBody.utf8.count)\r\nConnection: close\r\n\r\n\(expectedBody)"
+                    if String(data: respData, encoding: .utf8) != expected {
+                        failures.append("healthy-\(idx): response mismatch (got \(respData.count) bytes, expected \(expected.utf8.count))")
+                    }
+                } catch {
+                    failures.append("healthy-\(idx): \(error)")
+                }
+            }
+            t.start()
+        }
+
+        #expect(group.wait(timeout: .now() + .seconds(10)) == .success)
+        #expect(failures.snapshot().isEmpty, "Concurrent SIGPIPE/data failures: \(failures.snapshot())")
+    }
+
+    @Test("stop() immediately unblocks an idle connected socket even before HTTP headers are sent (S9)")
+    func stopImmediatelyUnblocksIdleConnectedSocket() throws {
+        let bridge = try VsockTCPBridge {
+            throw EngineProviderError.bridgeFailed("should not reach upstream for idle client")
+        }
+        bridge.startAccepting()
+
+        let port = bridge.localPort
+        // Connect and send NOTHING — bridge worker is blocked in readInitialHTTPHeaders() (5s SO_RCVTIMEO)
+        let idleClientFD = try RawTCPClient.connect(port: port)
+        defer { _ = Darwin.close(idleClientFD) }
+
+        // Give accept loop a moment to register idleClientFD in activeFDs and enter read()
+        usleep(50_000)
+
+        let readUnblocked = DispatchSemaphore(value: 0)
+        let readerThread = Thread {
+            var byte: UInt8 = 0
+            _ = Darwin.read(idleClientFD, &byte, 1)
+            readUnblocked.signal()
+        }
+        readerThread.start()
+
+        let t0 = Date()
+        bridge.stop()
+        let elapsed = Date().timeIntervalSince(t0)
+
+        #expect(elapsed < 1.5, "bridge.stop() stalled on idle pre-header socket: \(elapsed)s")
+        #expect(readUnblocked.wait(timeout: .now() + .seconds(2)) == .success)
+    }
+}
+
+private final class LockedList<Element>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [Element] = []
+
+    func append(_ item: Element) {
+        lock.lock()
+        items.append(item)
+        lock.unlock()
+    }
+
+    func snapshot() -> [Element] {
+        lock.lock()
+        let copy = items
+        lock.unlock()
+        return copy
+    }
 }

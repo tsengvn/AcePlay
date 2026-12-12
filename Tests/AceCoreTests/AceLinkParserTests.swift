@@ -159,18 +159,25 @@ struct AceLinkParserTests {
             "",
             "   ",
             "evil@host",
+            "evil@127.0.0.1",
             "host/path",
+            "127.0.0.1/path",
             "/path",
             "host?foo=bar",
             "host#frag",
             "http://192.168.1.40",
             "192.168.1.40:6878",
+            "127.0.0.1:6878:9999",
             "example.com:6878",
             "host:1:2",
             "[::1]:6878",
+            "[2001:db8::1]/path",
             "[example.com]",
             "host name",
             "host\nname",
+            "127.0.0.1\r\nX-Injected: 1",
+            "127.0.0.1\u{0000}",
+            "127.0.0.1\\path",
             "999.999.999.999",
             "-invalid.local",
             "invalid-.local",
@@ -180,5 +187,90 @@ struct AceLinkParserTests {
                 try AceLinkParser.validateRemoteHost(invalidHost)
             }
         }
+    }
+
+    @Test("Adversarial fuzzing: control chars, scheme smuggling, mixed-case hex, base32 magnets, and IPv6 hosts (E16, E27)")
+    func adversarialLinkParserFuzzing() throws {
+        // Mixed-case 40-hex normalization across all three hex entry points
+        let mixedHex = "aBcDeF0123456789AbCdEf0123456789aBcDeF01"
+        let expectedLower = "abcdef0123456789abcdef0123456789abcdef01"
+        #expect(try AceLinkParser.parse(mixedHex) == .contentID(expectedLower))
+        #expect(try AceLinkParser.parse("AcEsTrEaM://\(mixedHex)") == .contentID(expectedLower))
+        #expect(try AceLinkParser.parse("InFoHaSh:\(mixedHex)") == .infohash(expectedLower))
+
+        // 32-char base32 magnet containing &tr=, +, #, and % (both uppercase and lowercase base32)
+        let base32Magnet = "magnet:?xt=urn:btih:\(sampleBase32)&dn=A+B+C&tr=http://tracker.example/announce?p=1+2%203#live"
+        #expect(try AceLinkParser.parse(base32Magnet) == .magnet(base32Magnet))
+
+        let lowerBase32Magnet = "magnet:?xt=urn:btih:\(sampleBase32.lowercased())&tr=udp://t.example:80/a+b%2F#ch1"
+        #expect(try AceLinkParser.parse(lowerBase32Magnet) == .magnet(lowerBase32Magnet))
+
+        let encodedBase32Magnet = AceLinkParser.percentEncodeQueryValue(base32Magnet)
+        #expect(!encodedBase32Magnet.contains("+"))
+        #expect(!encodedBase32Magnet.contains("&"))
+        #expect(!encodedBase32Magnet.contains("#"))
+        #expect(encodedBase32Magnet.contains("%26tr%3D"))
+        #expect(encodedBase32Magnet.contains("%2B"))
+        #expect(encodedBase32Magnet.contains("%23"))
+        #expect(encodedBase32Magnet.contains("%2520"))
+
+        // Reject invalid base32 lengths and out-of-alphabet digits (0, 1, 8, 9)
+        for badBase32 in [
+            "magnet:?xt=urn:btih:\(String(sampleBase32.dropLast()))",   // 31 chars
+            "magnet:?xt=urn:btih:\(sampleBase32)A",                     // 33 chars
+            "magnet:?xt=urn:btih:00000000000000000000000000000000",     // '0' invalid in base32
+            "magnet:?xt=urn:btih:88888888888888888888888888888888",     // '8' invalid in base32
+            "magnet:?xt=urn:btih:99999999999999999999999999999999",     // '9' invalid in base32
+        ] {
+            #expect(throws: AceParseError.self) {
+                try AceLinkParser.parse(badBase32)
+            }
+        }
+
+        // Control character smuggling (\r, \n, \0, BEL, DEL) across all accepted formats
+        for controlPayload in [
+            "acestream://\(sampleHexLower)\r\(sampleHexLower)",
+            "acestream://\u{0000}\(sampleHexLower)",
+            "\u{0000}\(sampleHexLower)",
+            "\(sampleHexLower)\r\n\(sampleHexLower)",
+            "infohash:\(sampleHexLower)\u{0000}",
+            "infohash:\(sampleHexLower)\rfoo",
+            "magnet:?xt=urn:btih:\(sampleBase32)&tr=http://t.co\r\nX-Hdr:1",
+            "magnet:?xt=urn:btih:\(sampleBase32)\u{0000}",
+            "http://example.com/a.acelive\u{0000}",
+            "http://example.com/a\rb.acelive",
+            "http://example.com/a\nb.acelive",
+            "file:///tmp/a\u{0000}.acelive",
+            "/tmp/stream\u{007F}.acelive",
+            "/tmp/stream\u{0007}.acelive",
+        ] {
+            #expect(throws: AceParseError.self) {
+                try AceLinkParser.parse(controlPayload)
+            }
+        }
+
+        // Explicit scheme smuggling (mixed case, remote file:// host, data:, lavfi://, av://, javascript:)
+        for smuggled in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "lavfi://testsrc",
+            "LaVfI://testsrc=duration=10",
+            "av://avfoundation:0",
+            "AV://avfoundation:0",
+            "file:///etc/passwd",
+            "file://evil.com/path/stream.acelive",
+            "data:text/plain;base64,SGVsbG8=",
+            "ytdl://https://example.com/live",
+        ] {
+            #expect(throws: AceParseError.self) {
+                try AceLinkParser.parse(smuggled)
+            }
+        }
+
+        // Valid IPv6 normalization ([fe80::1], [2001:db8::1])
+        #expect(try AceLinkParser.validateRemoteHost("fe80::1") == "[fe80::1]")
+        #expect(try AceLinkParser.validateRemoteHost("[fe80::1]") == "[fe80::1]")
+        #expect(try AceLinkParser.validateRemoteHost("2001:db8::1") == "[2001:db8::1]")
+        #expect(try AceLinkParser.validateRemoteHost("[2001:db8::1]") == "[2001:db8::1]")
     }
 }

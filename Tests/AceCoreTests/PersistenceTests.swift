@@ -94,4 +94,179 @@ struct PersistenceTests {
         try Data("not valid json".utf8).write(to: fileURL, options: .atomic)
         #expect(AppSettings.load(from: fileURL) == AppSettings())
     }
+
+    @Test("ChannelStore handles concurrent TaskGroup recordPlay, toggleFavorite, and rename safely")
+    func channelStoreParallelTaskGroupConcurrency() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("concurrent-channels.json")
+
+        let store = ChannelStore(fileURL: fileURL)
+
+        // Seed 6 baseline channels so toggleFavorite and rename have real target IDs to race against recordPlay
+        var seededIDs: [UUID] = []
+        for idx in 1...6 {
+            let hex = String(format: "%040x", idx)
+            try await store.recordPlay(title: "Seed \(idx)", source: .contentID(hex), rawInput: hex)
+        }
+        seededIDs = await store.allChannels().map(\.id)
+        #expect(seededIDs.count == 6)
+
+        let targetIDs = seededIDs
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            // Concurrent new plays (24 distinct channels)
+            for idx in 101...124 {
+                group.addTask {
+                    let hex = String(format: "%040x", idx)
+                    try await store.recordPlay(
+                        title: "Parallel \(idx)",
+                        source: .contentID(hex),
+                        rawInput: "acestream://\(hex)"
+                    )
+                }
+            }
+
+            // Concurrent replays of seeded channels
+            for idx in 1...6 {
+                group.addTask {
+                    let hex = String(format: "%040x", idx)
+                    try await store.recordPlay(
+                        title: "Replayed \(idx)",
+                        source: .contentID(hex),
+                        rawInput: hex
+                    )
+                }
+            }
+
+            // Concurrent toggleFavorite (even number of toggles on id[0], odd on id[1] & id[2])
+            for _ in 0..<4 {
+                let id0 = targetIDs[0]
+                group.addTask {
+                    try await store.toggleFavorite(id: id0)
+                }
+            }
+            for _ in 0..<3 {
+                let id1 = targetIDs[1]
+                group.addTask {
+                    try await store.toggleFavorite(id: id1)
+                }
+            }
+            let id2 = targetIDs[2]
+            group.addTask {
+                try await store.toggleFavorite(id: id2)
+            }
+
+            // Concurrent renames
+            for step in 1...8 {
+                let targetID = targetIDs[step % targetIDs.count]
+                group.addTask {
+                    try await store.rename(id: targetID, title: "Renamed-\(step)")
+                }
+            }
+
+            try await group.waitForAll()
+        }
+
+        let inMemoryAll = await store.allChannels()
+        // 6 seeded (deduplicated) + 24 new = 30 total channels
+        #expect(inMemoryAll.count == 30)
+        #expect(Set(inMemoryAll.map(\.id)).count == 30)
+
+        let byID = Dictionary(uniqueKeysWithValues: inMemoryAll.map { ($0.id, $0) })
+        #expect(byID[targetIDs[0]]?.isFavorite == false) // 4 toggles -> false
+        #expect(byID[targetIDs[1]]?.isFavorite == true)  // 3 toggles -> true
+        #expect(byID[targetIDs[2]]?.isFavorite == true)  // 1 toggle  -> true
+
+        // Fresh actor reloaded from disk must match persisted state without JSON corruption
+        let reloaded = ChannelStore(fileURL: fileURL)
+        let reloadedAll = await reloaded.allChannels()
+        #expect(reloadedAll.count == 30)
+        #expect(Set(reloadedAll.map(\.id)) == Set(inMemoryAll.map(\.id)))
+        #expect(Set(await reloaded.favorites().map(\.id)) == Set([targetIDs[1], targetIDs[2]]))
+    }
+
+    @Test("ChannelStore preserves multiple favorites while capping 60 non-favorite recents at 50 across disk reload")
+    func channelStorePreservesAllFavoritesAcross60RecentInsertionsAndReload() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("cap-reload-channels.json")
+
+        let store = ChannelStore(fileURL: fileURL)
+
+        // Create 5 favorites before & interleaved with 60 non-favorites
+        var expectedFavoriteIDs: Set<UUID> = []
+        for favIdx in 1...3 {
+            let hex = String(format: "f%039x", favIdx)
+            try await store.recordPlay(title: "Fav \(favIdx)", source: .contentID(hex), rawInput: hex)
+            let created = try #require(await store.allChannels().first)
+            try await store.toggleFavorite(id: created.id)
+            expectedFavoriteIDs.insert(created.id)
+        }
+
+        for idx in 1...30 {
+            let hex = String(format: "%040x", idx)
+            try await store.recordPlay(title: "NonFav \(idx)", source: .contentID(hex), rawInput: hex)
+        }
+
+        for favIdx in 4...5 {
+            let hex = String(format: "f%039x", favIdx)
+            try await store.recordPlay(title: "Fav \(favIdx)", source: .contentID(hex), rawInput: hex)
+            let created = try #require(await store.allChannels().first)
+            try await store.toggleFavorite(id: created.id)
+            expectedFavoriteIDs.insert(created.id)
+        }
+
+        for idx in 31...60 {
+            let hex = String(format: "%040x", idx)
+            try await store.recordPlay(title: "NonFav \(idx)", source: .contentID(hex), rawInput: hex)
+        }
+
+        #expect(await store.favorites().count == 5)
+        #expect(Set(await store.favorites().map(\.id)) == expectedFavoriteIDs)
+        let recentsInMemory = await store.recents()
+        #expect(recentsInMemory.count == 50)
+        #expect(recentsInMemory.first?.title == "NonFav 60")
+        #expect(recentsInMemory.last?.title == "NonFav 11")
+        #expect(await store.allChannels().count == 55)
+
+        // Reload from disk and verify cap + favorite preservation survived serialization
+        let reloaded = ChannelStore(fileURL: fileURL)
+        #expect(await reloaded.favorites().count == 5)
+        #expect(Set(await reloaded.favorites().map(\.id)) == expectedFavoriteIDs)
+        let recentsReloaded = await reloaded.recents()
+        #expect(recentsReloaded.count == 50)
+        #expect(Set(recentsReloaded.map(\.title)) == Set((11...60).map { "NonFav \($0)" }))
+        #expect(await reloaded.allChannels().count == 55)
+    }
+
+    @Test("AppSettings and ChannelStore fall back gracefully on diverse corrupt JSON payloads")
+    func corruptFilesGracefullyFallbackToDefaults() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let settingsURL = dir.appendingPathComponent("settings.json")
+        let channelsURL = dir.appendingPathComponent("channels.json")
+
+        let corruptPayloads: [Data] = [
+            Data(),
+            Data("{\"engineMode\":".utf8),
+            Data("{\"autoStartVM\":\"not-a-bool\"}".utf8),
+            Data("{\"engineMode\":{\"unknownCase\":{}},\"autoStartVM\":true,\"deinterlace\":true,\"defaultAudioLang\":\"en\"}".utf8),
+            Data([0x00, 0xFF, 0xFE, 0x01, 0x7B]),
+            Data("[]".utf8),
+        ]
+
+        for payload in corruptPayloads {
+            try payload.write(to: settingsURL, options: .atomic)
+            #expect(AppSettings.load(from: settingsURL) == AppSettings())
+        }
+
+        // Corrupt channels.json (object instead of array, truncated JSON, binary garbage)
+        for payload in [Data("{}".utf8), Data("[{\"id\":".utf8), Data([0xFF, 0x00, 0xAA])] {
+            try payload.write(to: channelsURL, options: .atomic)
+            let store = ChannelStore(fileURL: channelsURL)
+            #expect(await store.allChannels().isEmpty)
+        }
+    }
 }

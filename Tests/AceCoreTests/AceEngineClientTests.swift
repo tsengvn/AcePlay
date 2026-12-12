@@ -95,6 +95,20 @@ struct AceEngineClientTests {
         let malicious = URL(string: "https://evil:pw@attacker.com:9999/ace/r/1?x=1")!
         let rebased = AceEngineClient.rebase(malicious, onto: URL(string: "http://127.0.0.1:51234")!)
         #expect(rebased?.absoluteString == "http://127.0.0.1:51234/ace/r/1?x=1")
+
+        // 4. Rebase neutralizes file://, lavfi://, av:// schemes onto http://engine-host and rejects unrebaseable opaque URIs
+        let localBase = URL(string: "http://127.0.0.1:51234")!
+        for dangerousURL in [
+            URL(string: "file:///etc/passwd")!,
+            URL(string: "lavfi://testsrc")!,
+            URL(string: "av://avfoundation:0")!,
+        ] {
+            let neutralized = try #require(AceEngineClient.rebase(dangerousURL, onto: localBase))
+            #expect(neutralized.scheme == "http")
+            #expect(neutralized.host == "127.0.0.1")
+            #expect(neutralized.port == 51234)
+        }
+        #expect(AceEngineClient.rebase(URL(string: "javascript:alert(1)")!, onto: localBase) == nil)
     }
 
     @Test("Manually percent-encodes magnet query values without leaving + unencoded")
@@ -264,6 +278,232 @@ struct AceEngineClientTests {
         #expect(recorded[0].httpMethod == "GET")
         #expect(recorded[0].url?.absoluteString == "http://127.0.0.1:51234/ace/cmd/abc?method=stop")
         #expect(recorded[1].url?.absoluteString == "http://127.0.0.1:51234/ace/cmd/abc?token=xyz&method=stop")
+    }
+
+    // MARK: - Golden Ace Stream 3.2.11 Contract Tests (E5, E14, E21)
+
+    private static func goldenFixturesDirectory(filePath: String = #filePath) -> URL {
+        URL(fileURLWithPath: filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("AceEngineRuntimeTests")
+            .appendingPathComponent("Fixtures")
+            .appendingPathComponent("engine-3.2.11")
+    }
+
+    private static func loadGoldenFixture(_ filename: String, filePath: String = #filePath) throws -> Data {
+        let url = goldenFixturesDirectory(filePath: filePath).appendingPathComponent(filename)
+        return try Data(contentsOf: url)
+    }
+
+    @Test("Decodes all 7 real Ace Stream 3.2.11 golden fixtures through AceEngineClient")
+    func decodesAllSevenGolden3211Fixtures() async throws {
+        let baseURL = URL(string: "http://127.0.0.1:51234")!
+
+        // 1. version.json (includes extra `websocket_port` field)
+        let versionData = try Self.loadGoldenFixture("version.json")
+        let versionJSON = try #require(String(data: versionData, encoding: .utf8))
+        #expect(versionJSON.contains("\"websocket_port\""))
+
+        let versionClient = AceEngineClient(baseURL: baseURL) { request in
+            (versionData, Self.makeHTTPResponse(url: request.url!))
+        }
+        let version = try await versionClient.version()
+        #expect(version == AceEngineVersion(version: "3.2.11", platform: "linux", code: 3021100))
+
+        // 2. getstream-acelive-post.json (`is_live: 0` integer, URLs rebased onto :51234)
+        let postData = try Self.loadGoldenFixture("getstream-acelive-post.json")
+        let capturedPost = LockedBox<URLRequest?>(nil)
+        let postClient = AceEngineClient(baseURL: baseURL) { request in
+            capturedPost.set(request)
+            return (postData, Self.makeHTTPResponse(url: request.url!))
+        }
+        let session = try await postClient.startStream(
+            transportFileData: Data("d4:infod4:name4:liveee".utf8),
+            filename: "broadcast.acelive",
+            pid: "golden-post-1"
+        )
+        #expect(capturedPost.get()?.httpMethod == "POST")
+        #expect(capturedPost.get()?.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
+        #expect(session.infohash == "31e32a6d3f59b968104caab59fab392971f13ef9")
+        #expect(session.playbackSessionID == "2bab256916f9f0e6b4698591eba5ad4de07271cf")
+        #expect(session.isLive == false)
+        #expect(
+            session.playbackURL.absoluteString
+                == "http://127.0.0.1:51234/ace/r/31e32a6d3f59b968104caab59fab392971f13ef9/bd451536c4556891d175f4a181eef853"
+        )
+        #expect(
+            session.statURL.absoluteString
+                == "http://127.0.0.1:51234/ace/stat/31e32a6d3f59b968104caab59fab392971f13ef9/bd451536c4556891d175f4a181eef853"
+        )
+        #expect(
+            session.commandURL.absoluteString
+                == "http://127.0.0.1:51234/ace/cmd/31e32a6d3f59b968104caab59fab392971f13ef9/bd451536c4556891d175f4a181eef853"
+        )
+
+        // 2b. Verify `is_live: 1` integer variant derived from the same golden fixture shape
+        let postLiveJSON = try #require(String(data: postData, encoding: .utf8))
+            .replacingOccurrences(of: "\"is_live\": 0", with: "\"is_live\": 1")
+            .replacingOccurrences(of: "127.0.0.1:61280", with: "127.0.0.1:6878")
+        let liveClient = AceEngineClient(baseURL: baseURL) { request in
+            (Data(postLiveJSON.utf8), Self.makeHTTPResponse(url: request.url!))
+        }
+        let liveSession = try await liveClient.startStream(
+            source: .contentID("31e32a6d3f59b968104caab59fab392971f13ef9"),
+            pid: "golden-live-1"
+        )
+        #expect(liveSession.isLive == true)
+        #expect(
+            liveSession.playbackURL.absoluteString
+                == "http://127.0.0.1:51234/ace/r/31e32a6d3f59b968104caab59fab392971f13ef9/bd451536c4556891d175f4a181eef853"
+        )
+        #expect(
+            liveSession.statURL.absoluteString
+                == "http://127.0.0.1:51234/ace/stat/31e32a6d3f59b968104caab59fab392971f13ef9/bd451536c4556891d175f4a181eef853"
+        )
+        #expect(
+            liveSession.commandURL.absoluteString
+                == "http://127.0.0.1:51234/ace/cmd/31e32a6d3f59b968104caab59fab392971f13ef9/bd451536c4556891d175f4a181eef853"
+        )
+
+        // 3. stat-prebuf.json
+        let statPrebufData = try Self.loadGoldenFixture("stat-prebuf.json")
+        let capturedStat = LockedBox<URLRequest?>(nil)
+        let statClient = AceEngineClient(baseURL: baseURL) { request in
+            capturedStat.set(request)
+            return (statPrebufData, Self.makeHTTPResponse(url: request.url!))
+        }
+        let prebufStats = try await statClient.fetchStats(
+            statURL: URL(string: "http://127.0.0.1:6878/ace/stat/31e32a6d3f59b968104caab59fab392971f13ef9/bd451536c4556891d175f4a181eef853")!
+        )
+        #expect(
+            capturedStat.get()?.url?.absoluteString
+                == "http://127.0.0.1:51234/ace/stat/31e32a6d3f59b968104caab59fab392971f13ef9/bd451536c4556891d175f4a181eef853"
+        )
+        #expect(prebufStats == AceStreamStats(
+            status: .prebuf,
+            peers: 0,
+            speedDownKBps: 0,
+            speedUpKBps: 0,
+            downloadedBytes: 0,
+            uploadedBytes: 0,
+            progress: 0
+        ))
+
+        // 4. command-stop.json
+        let stopData = try Self.loadGoldenFixture("command-stop.json")
+        let capturedStop = LockedBox<URLRequest?>(nil)
+        let stopClient = AceEngineClient(baseURL: baseURL) { request in
+            capturedStop.set(request)
+            return (stopData, Self.makeHTTPResponse(url: request.url!))
+        }
+        await stopClient.stopStream(
+            commandURL: URL(string: "http://127.0.0.1:6878/ace/cmd/31e32a6d3f59b968104caab59fab392971f13ef9/bd451536c4556891d175f4a181eef853")!
+        )
+        #expect(
+            capturedStop.get()?.url?.absoluteString
+                == "http://127.0.0.1:51234/ace/cmd/31e32a6d3f59b968104caab59fab392971f13ef9/bd451536c4556891d175f4a181eef853?method=stop"
+        )
+
+        // 5. stat-after-stop.json -> .staleSession
+        let statAfterStopData = try Self.loadGoldenFixture("stat-after-stop.json")
+        let staleClient = AceEngineClient(baseURL: baseURL) { request in
+            (statAfterStopData, Self.makeHTTPResponse(url: request.url!))
+        }
+        await #expect(throws: AceEngineError.staleSession) {
+            try await staleClient.fetchStats(statURL: session.statURL)
+        }
+
+        // 6. error-invalid-id.json -> .engineError("failed to load content")
+        let invalidIDData = try Self.loadGoldenFixture("error-invalid-id.json")
+        let invalidIDClient = AceEngineClient(baseURL: baseURL) { request in
+            (invalidIDData, Self.makeHTTPResponse(url: request.url!))
+        }
+        await #expect(throws: AceEngineError.engineError("failed to load content")) {
+            try await invalidIDClient.startStream(
+                source: .contentID("0000000000000000000000000000000000000000"),
+                pid: "invalid-id"
+            )
+        }
+
+        // 7. error-missing-descriptor.json -> .engineError("missing content descriptor")
+        let missingDescData = try Self.loadGoldenFixture("error-missing-descriptor.json")
+        let missingDescClient = AceEngineClient(baseURL: baseURL) { request in
+            (missingDescData, Self.makeHTTPResponse(url: request.url!))
+        }
+        await #expect(throws: AceEngineError.engineError("missing content descriptor")) {
+            try await missingDescClient.startStream(
+                transportFileData: Data(),
+                filename: "empty.acelive",
+                pid: "missing-desc"
+            )
+        }
+    }
+
+    @Test("Rebases :6878 golden URLs onto :51234, remote IPv4, and remote IPv6 hosts ([fe80::1], [2001:db8::1])")
+    func rebasesGoldenURLsAcrossLocalIPv4AndIPv6Hosts() async throws {
+        let rawFixture = try #require(String(data: try Self.loadGoldenFixture("getstream-acelive-post.json"), encoding: .utf8))
+        let engine6878JSON = rawFixture.replacingOccurrences(of: "127.0.0.1:61280", with: "127.0.0.1:6878")
+        let statPrebufData = try Self.loadGoldenFixture("stat-prebuf.json")
+        let stopData = try Self.loadGoldenFixture("command-stop.json")
+        let versionData = try Self.loadGoldenFixture("version.json")
+
+        let baseTargets: [(base: String, expectedPrefix: String)] = [
+            ("http://127.0.0.1:51234", "http://127.0.0.1:51234"),
+            ("http://192.168.1.40:6878", "http://192.168.1.40:6878"),
+            ("http://[fe80::1]:6878", "http://[fe80::1]:6878"),
+            ("http://[2001:db8::1]:6878", "http://[2001:db8::1]:6878"),
+        ]
+
+        let expectedPathSuffix = "31e32a6d3f59b968104caab59fab392971f13ef9/bd451536c4556891d175f4a181eef853"
+
+        for target in baseTargets {
+            let baseURL = try #require(URL(string: target.base))
+            let requests = LockedBox<[URLRequest]>([])
+
+            let client = AceEngineClient(baseURL: baseURL) { request in
+                requests.mutate { $0.append(request) }
+                let path = request.url?.path ?? ""
+                if path == "/webui/api/service" {
+                    return (versionData, Self.makeHTTPResponse(url: request.url!))
+                } else if path == "/ace/getstream" {
+                    return (Data(engine6878JSON.utf8), Self.makeHTTPResponse(url: request.url!))
+                } else if path.hasPrefix("/ace/stat/") {
+                    return (statPrebufData, Self.makeHTTPResponse(url: request.url!))
+                } else {
+                    return (stopData, Self.makeHTTPResponse(url: request.url!))
+                }
+            }
+
+            let version = try await client.version()
+            #expect(version.version == "3.2.11")
+
+            let session = try await client.startStream(
+                source: .contentID("31e32a6d3f59b968104caab59fab392971f13ef9"),
+                pid: "rebase-test"
+            )
+            #expect(session.playbackURL.absoluteString == "\(target.expectedPrefix)/ace/r/\(expectedPathSuffix)")
+            #expect(session.statURL.absoluteString == "\(target.expectedPrefix)/ace/stat/\(expectedPathSuffix)")
+            #expect(session.commandURL.absoluteString == "\(target.expectedPrefix)/ace/cmd/\(expectedPathSuffix)")
+
+            // Passing an un-rebased :6878 URL into fetchStats/stopStream must still rebase onto target baseURL
+            let stats = try await client.fetchStats(
+                statURL: URL(string: "http://127.0.0.1:6878/ace/stat/\(expectedPathSuffix)")!
+            )
+            #expect(stats.status == .prebuf)
+
+            await client.stopStream(
+                commandURL: URL(string: "http://127.0.0.1:6878/ace/cmd/\(expectedPathSuffix)")!
+            )
+
+            let recordedURLs = requests.get().compactMap { $0.url?.absoluteString }
+            #expect(recordedURLs == [
+                "\(target.expectedPrefix)/webui/api/service?method=get_version",
+                "\(target.expectedPrefix)/ace/getstream?id=31e32a6d3f59b968104caab59fab392971f13ef9&format=json&pid=rebase-test",
+                "\(target.expectedPrefix)/ace/stat/\(expectedPathSuffix)",
+                "\(target.expectedPrefix)/ace/cmd/\(expectedPathSuffix)?method=stop",
+            ])
+        }
     }
 }
 

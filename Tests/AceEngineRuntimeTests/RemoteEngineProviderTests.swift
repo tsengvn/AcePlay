@@ -35,6 +35,10 @@ struct RemoteEngineProviderTests {
             ("engine.local", 8080, "http://engine.local:8080"),
             ("::1", 6878, "http://[::1]:6878"),
             ("[::1]", 6878, "http://[::1]:6878"),
+            ("fe80::1", 6878, "http://[fe80::1]:6878"),
+            ("[fe80::1]", 6878, "http://[fe80::1]:6878"),
+            ("2001:db8::1", 6878, "http://[2001:db8::1]:6878"),
+            ("[2001:db8::1]", 6878, "http://[2001:db8::1]:6878"),
         ]
 
         for item in cases {
@@ -68,15 +72,20 @@ struct RemoteEngineProviderTests {
             "",
             "   ",
             "user@127.0.0.1",
+            "evil@127.0.0.1",
             "127.0.0.1/evil",
+            "127.0.0.1/path",
             "127.0.0.1?a=b",
             "127.0.0.1#frag",
             "127.0.0.1:6878",
+            "127.0.0.1:6878:9999",
             "host:1:2",
             "999.999.999.999",
             "-bad.local",
             "bad..host",
             "bad host",
+            "127.0.0.1\r\nHost: evil",
+            "127.0.0.1\u{0000}",
             "[not-ipv6]",
         ]
 
@@ -112,9 +121,16 @@ struct RemoteEngineProviderTests {
     func failsHealthCheckOnBadResponses() async {
         let badPayloads: [(status: Int, body: String)] = [
             (500, "Internal Server Error"),
+            (502, "Bad Gateway"),
+            (503, "Service Unavailable"),
+            (404, "Not Found"),
+            (200, ""),
             (200, "not-json"),
+            (200, "<html><body>500 error</body></html>"),
+            (200, #"{"result": {"version": "3.2.11""#), // truncated JSON
             (200, #"{"result": null, "error": "engine busy"}"#),
             (200, #"{"result": {"platform": "linux"}, "error": null}"#),
+            (200, #"{"result": {"platform": "linux", "version": "", "code": 3021100}, "error": null}"#),
         ]
 
         for sample in badPayloads {

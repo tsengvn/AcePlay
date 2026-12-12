@@ -293,6 +293,8 @@ struct AcePlayerTests {
             URL(string: "av://avfoundation:0")!,
             URL(string: "https://127.0.0.1:6878/sample.ts")!,
             URL(string: "lavfi://testsrc")!,
+            URL(string: "data:text/plain;base64,SGVsbG8=")!,
+            URL(string: "http:///missing-host.ts")!,
         ]
 
         for badURL in disallowedURLs {
@@ -444,6 +446,8 @@ struct AcePlayerTests {
             URL(string: "https://127.0.0.1:6878/sample.ts")!,
             URL(string: "ytdl://example.com/stream")!,
             URL(string: "av://avfoundation:0")!,
+            URL(string: "lavfi://testsrc")!,
+            URL(string: "data:text/plain;base64,SGVsbG8=")!,
             URL(string: "acestream://0123456789abcdef0123456789abcdef01234567")!,
         ]
 
@@ -451,6 +455,85 @@ struct AcePlayerTests {
             #expect(throws: ExternalPlayerError.invalidStreamURL) {
                 try ExternalPlayerLauncher.openInVLC(url: badURL)
             }
+        }
+    }
+
+    @Test("Survives rapid load -> load -> stop -> shutdownSync stress and double shutdownSync idempotency (E18)")
+    func rapidLifecycleStressAndDoubleShutdownIdempotency() async throws {
+        let server = try LoopbackHTTPFileServer(fileURL: try sampleFixtureURL())
+        defer { server.stop() }
+
+        let url1 = URL(string: "http://127.0.0.1:\(server.port)/sample.ts?ch=1")!
+        let url2 = URL(string: "http://127.0.0.1:\(server.port)/sample.ts?ch=2")!
+        let url3 = URL(string: "http://127.0.0.1:\(server.port)/sample.ts?ch=3")!
+
+        // Burst 1: Immediate back-to-back load -> load -> stop -> shutdownSync without waiting for decode
+        do {
+            let controller = await makeTestController()
+            let errorBox = ErrorBox()
+            controller.onError = { errorBox.append($0) }
+
+            controller.load(url: url1)
+            controller.load(url: url2)
+            controller.stop()
+
+            let t0 = ContinuousClock.now
+            controller.shutdownSync(timeoutSeconds: 3.0)
+            let elapsed = ContinuousClock.now - t0
+            #expect(elapsed < .seconds(3))
+
+            // Second shutdownSync must be an immediate idempotent no-op
+            let t1 = ContinuousClock.now
+            controller.shutdownSync(timeoutSeconds: 3.0)
+            #expect(ContinuousClock.now - t1 < .milliseconds(200))
+            #expect(errorBox.errors.isEmpty)
+        }
+
+        // Burst 2: Decode -> rapid channel switches (load -> load -> stop -> load) -> stop -> double shutdownSync -> post-shutdown no-ops
+        do {
+            let controller = await makeTestController()
+            let snapshotBox = SnapshotBox()
+            let errorBox = ErrorBox()
+            controller.onSnapshot = { snapshotBox.update($0) }
+            controller.onError = { errorBox.append($0) }
+
+            controller.load(url: url1)
+            let firstDecoded = await waitUntil(timeoutSeconds: 5.0) {
+                snapshotBox.latest.videoWidth > 0
+            }
+            #expect(firstDecoded)
+
+            // Rapid channel switch sequence
+            controller.load(url: url2)
+            controller.load(url: url3)
+            controller.stop()
+            controller.load(url: url1)
+
+            let reloadedDecoded = await waitUntil(timeoutSeconds: 5.0) {
+                snapshotBox.latest.videoWidth == 1280 && snapshotBox.latest.videoHeight == 720
+            }
+            #expect(reloadedDecoded, "Expected stream to decode after rapid switch; errors: \(errorBox.errors)")
+
+            controller.stop()
+
+            let t0 = ContinuousClock.now
+            controller.shutdownSync(timeoutSeconds: 3.0)
+            #expect(ContinuousClock.now - t0 < .seconds(3))
+
+            // Double shutdownSync idempotency
+            let t1 = ContinuousClock.now
+            controller.shutdownSync(timeoutSeconds: 3.0)
+            #expect(ContinuousClock.now - t1 < .milliseconds(200))
+
+            // Post-shutdown commands must be safe no-ops without crashing or emitting errors
+            controller.load(url: url2)
+            controller.stop()
+            controller.setPaused(true)
+            controller.setVolume(50, muted: true)
+            controller.selectTrack(type: .audio, id: nil)
+            try? await Task.sleep(nanoseconds: 50_000_000)
+
+            #expect(errorBox.errors.isEmpty, "Unexpected errors during rapid lifecycle stress: \(errorBox.errors)")
         }
     }
 }
