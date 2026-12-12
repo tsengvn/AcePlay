@@ -1,0 +1,188 @@
+{
+  "schema_version": 1,
+  "alpine": {
+    "branch": "v3.25",
+    "repo": "main",
+    "arch": "aarch64",
+    "mirror": "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64",
+    "packages": {
+      "linux-virt": {
+        "version": "7.3.8-r0",
+        "filename": "linux-virt-7.3.8-r0.apk",
+        "sha256": "367cb89d78bd84e7ac79775344236c7e4721378e799aff425f1b79bb5cb48bad"
+      },
+      "busybox-static": {
+        "version": "1.38.0-r9",
+        "filename": "busybox-static-1.38.0-r9.apk",
+        "sha256": "f8bb13c6250b78d96be79ec5447fda1ef732513ea6ff6ce1a4a2d0938372e8bc"
+      },
+      "socat": {
+        "version": "1.8.1.3-r1",
+        "filename": "socat-1.8.1.3-r1.apk",
+        "sha256": "7280fa24fba1a9724f664eba9940564d3bfec979999f3c191038f91f9b20f604"
+      },
+      "musl": {
+        "version": "1.2.6-r7",
+        "filename": "musl-1.2.6-r7.apk",
+        "sha256": "1940044c6e276d36caa76b930eed6b091509c0e016c8bad63ca7f39937bc25ec"
+      },
+      "libcrypto3": {
+        "version": "3.5.10-r0",
+        "filename": "libcrypto3-3.5.10-r0.apk",
+        "sha256": "9f0041b9f4cebf0399316e305523bf36cc68db124c4ccfec9de989c7bf39b4ae"
+      },
+      "libssl3": {
+        "version": "3.5.10-r0",
+        "filename": "libssl3-3.5.10-r0.apk",
+        "sha256": "599e7da3c161853553e3c8ab372b8517afdf3465dd1331684b61a34207e74570"
+      },
+      "readline": {
+        "version": "8.3.3-r1",
+        "filename": "readline-8.3.3-r1.apk",
+        "sha256": "cb6835c250e155df7dc6a183e676a01c7e8858c08119769c167dd64a397e79da"
+      },
+      "libncursesw": {
+        "version": "6.6_p20261114-r0",
+        "filename": "libncursesw-6.6_p20261114-r0.apk",
+        "sha256": "33a6a5597ced274e2db7de049b19a186444e166b405037646bf69e2280caa170"
+      },
+      "ncurses-libs": {
+        "version": "6.6_p20261114-r0",
+        "filename": "ncurses-libs-6.6_p20261114-r0.apk",
+        "sha256": "c4d9813838ec23ca6569a4ad214f68e33ab7d7516ceab4b394373880e4ddd038"
+      }
+    }
+  },
+  "ubuntu_base": {
+    "version": "22.04.5",
+    "filename": "ubuntu-base-22.04.5-base-amd64.tar.gz",
+    "url": "https://cdimage.ubuntu.com/ubuntu-base/releases/22.04/release/ubuntu-base-22.04.5-base-amd64.tar.gz",
+    "sha256": "242cd8898b33ea806ef5f13b1076ed7c76f9f989d18384452f7166692438ff1a"
+  },
+  "python_build_standalone": {
+    "version": "3.10.19+20251014",
+    "filename": "cpython-3.10.19+20251014-x86_64-unknown-linux-gnu-install_only.tar.gz",
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20251014/cpython-3.10.19+20251014-x86_64-unknown-linux-gnu-install_only.tar.gz",
+    "sha256": "85c96114de83d783db18137f3858bcd3b5a9c4cbe9053f0072d7b5f52154a8c9"
+  },
+  "acestream": {
+    "version": "3.2.11",
+    "filename": "acestream_3.2.11_ubuntu_22.04_x86_64_py3.10.tar.gz",
+    "url": "https://download.acestream.media/linux/acestream_3.2.11_ubuntu_22.04_x86_64_py3.10.tar.gz",
+    "sha256": "9b6bbd76a55e5a434641afae3b9cf8e6154ce1cf392152ec3aed5ac265432b2e"
+  },
+  "wheels": [
+    {
+      "name": "PyNaCl",
+      "version": "1.5.0",
+      "filename": "PyNaCl-1.5.0-cp36-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/66/28/ca86676b69bf9f90e710571b67450508484388bfce09acf8a46f0b8c785f/PyNaCl-1.5.0-cp36-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "sha256": "06b8f6fa7f5de8d5d2f7573fe8c863c051225a27b61e6860fd047b1775807858"
+    },
+    {
+      "name": "aiohttp",
+      "version": "3.9.5",
+      "filename": "aiohttp-3.9.5-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/a0/09/e7637f4f0760cad4d67347bbd8311c6ad0259a3fc01f04555af9e84bd378/aiohttp-3.9.5-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "sha256": "c26959ca7b75ff768e2776d8055bf9582a6267e24556bb7f7bd29e677932be72"
+    },
+    {
+      "name": "aiosignal",
+      "version": "1.3.1",
+      "filename": "aiosignal-1.3.1-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/76/ac/a7305707cb852b7e16ff80eaf5692309bde30e2b1100a1fcacdc8f731d97/aiosignal-1.3.1-py3-none-any.whl",
+      "sha256": "f8376fb07dd1e86a584e4fcdec80b36b7f81aac666ebc724e2c090300dd83b17"
+    },
+    {
+      "name": "apsw",
+      "version": "3.46.1.0",
+      "filename": "apsw-3.46.1.0-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/a2/80/ef47105a4de7aa5e09552a5309e8f2e8240a5c7f016bb43e655256e6d9ec/apsw-3.46.1.0-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "sha256": "110dae383750f75fc57d63ea14a759e4309886e1dd5243993db7eaa8f9d06d90"
+    },
+    {
+      "name": "async-timeout",
+      "version": "4.0.3",
+      "filename": "async_timeout-4.0.3-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/a7/fa/e01228c2938de91d47b307831c62ab9e4001e747789d0b05baf779a6488c/async_timeout-4.0.3-py3-none-any.whl",
+      "sha256": "7405140ff1230c310e51dc27b3145b9092d659ce68ff733fb0cefe3ee42be028"
+    },
+    {
+      "name": "attrs",
+      "version": "23.2.0",
+      "filename": "attrs-23.2.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/e0/44/827b2a91a5816512fcaf3cc4ebc465ccd5d598c45cefa6703fcf4a79018f/attrs-23.2.0-py3-none-any.whl",
+      "sha256": "99b87a485a5820b23b879f04c2305b44b951b502fd64be915879d77a7e8fc6f1"
+    },
+    {
+      "name": "cffi",
+      "version": "2.1.1",
+      "filename": "cffi-2.1.1-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/75/77/60bebf6f818bec84210ac5b6979ce4eeadce6fbbaabc9c7ab23e506d1ce5/cffi-2.1.1-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "sha256": "194cffa889098ced9976c3fc6340305e43f6303657d298da55366907c05c22d6"
+    },
+    {
+      "name": "frozenlist",
+      "version": "1.4.1",
+      "filename": "frozenlist-1.4.1-cp310-cp310-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/ec/25/0c87df2e53c0c5d90f7517ca0ff7aca78d050a8ec4d32c4278e8c0e52e51/frozenlist-1.4.1-cp310-cp310-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "sha256": "a9b2de4cf0cdd5bd2dee4c4f63a653c61d2408055ab77b151c1957f221cabf2a"
+    },
+    {
+      "name": "idna",
+      "version": "3.22",
+      "filename": "idna-3.22-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/30/a7/caf58945e4b58d65a2e1600a58874c054186ed409c4ea39de423a0862dcb/idna-3.22-py3-none-any.whl",
+      "sha256": "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4"
+    },
+    {
+      "name": "iso8601",
+      "version": "0.1.13",
+      "filename": "iso8601-0.1.13-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/98/ad/5b6342bec1ce40b5f4783fa552f10109e159b734909d11a71513b240d7dd/iso8601-0.1.13-py3-none-any.whl",
+      "sha256": "6f02f01dd13320a7f280e58516dc8d1950dfaf77527cc365a398cd9de4d3c692"
+    },
+    {
+      "name": "lxml",
+      "version": "5.3.0",
+      "filename": "lxml-5.3.0-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/43/af/dd3f58cc7d946da6ae42909629a2b1d5dd2d1b583334d4af9396697d6863/lxml-5.3.0-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "sha256": "41ce1f1e2c7755abfc7e759dc34d7d05fd221723ff822947132dc934d122fe22"
+    },
+    {
+      "name": "multidict",
+      "version": "6.0.5",
+      "filename": "multidict-6.0.5-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/33/62/2c9085e571318d51212a6914566fe41dd0e33d7f268f7e2f23dcd3f06c56/multidict-6.0.5-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "sha256": "21fd81c4ebdb4f214161be351eb5bcf385426bf023041da2fd9e60681f3cebae"
+    },
+    {
+      "name": "psutil",
+      "version": "5.9.8",
+      "filename": "psutil-5.9.8-cp36-abi3-manylinux_2_12_x86_64.manylinux2010_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/c5/4f/0e22aaa246f96d6ac87fe5ebb9c5a693fbe8877f537a1022527c47ca43c5/psutil-5.9.8-cp36-abi3-manylinux_2_12_x86_64.manylinux2010_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "sha256": "d06016f7f8625a1825ba3732081d77c94589dca78b7a3fc072194851e88461a4"
+    },
+    {
+      "name": "pycparser",
+      "version": "3.11",
+      "filename": "pycparser-3.11-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/90/11/0e6f11117525ff0eec40ebac3d313376f102df93ca44ad9e893ee85e4f89/pycparser-3.11-py3-none-any.whl",
+      "sha256": "51d5a8ba2be0bbe440b99d2112604c95bbbc3c2748a64260186c541e1729cd80"
+    },
+    {
+      "name": "pycryptodome",
+      "version": "3.20.0",
+      "filename": "pycryptodome-3.20.0-cp35-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/af/20/5f29ec45462360e7f61e8688af9fe4a0afae057edfabdada662e11bf97e7/pycryptodome-3.20.0-cp35-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "sha256": "76cb39afede7055127e35a444c1c041d2e8d2f1f9c121ecef573757ba4cd2c3c"
+    },
+    {
+      "name": "yarl",
+      "version": "1.9.4",
+      "filename": "yarl-1.9.4-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/c3/a0/0ade1409d184cbc9e85acd403a386a7c0563b92ff0f26d138ff9e86e48b4/yarl-1.9.4-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "sha256": "357495293086c5b6d34ca9616a43d329317feab7917518bc97a08f9e55648455"
+    }
+  ]
+}
