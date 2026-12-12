@@ -147,6 +147,105 @@ struct VMAssetManifestTests {
         #expect(!manifest.kernel.modulesLoadOrder.isEmpty)
     }
 
+    @Test("AceEngineClient decodes all 7 real 3.2.11 golden fixtures and rebases IPv4/IPv6 URLs")
+    func aceEngineClientDecodesGolden3211Fixtures() async throws {
+        let dir = Self.fixturesDirectory()
+        func loadFixture(_ name: String) throws -> Data {
+            try Data(contentsOf: dir.appendingPathComponent(name))
+        }
+        @Sendable func makeHTTP200(_ request: URLRequest) -> HTTPURLResponse {
+            HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+        }
+
+        // 1. version.json (top-level `result` with extra `websocket_port`)
+        let versionData = try loadFixture("version.json")
+        let versionClient = AceEngineClient(baseURL: URL(string: "http://127.0.0.1:51234")!) { req in
+            (versionData, makeHTTP200(req))
+        }
+        let version = try await versionClient.version()
+        #expect(version == AceEngineVersion(version: "3.2.11", platform: "linux", code: 3021100))
+
+        // 2. getstream-acelive-post.json (integer `is_live: 0`, URLs on :61280 rebased onto :51234 and IPv6 [::1]:54321)
+        let getstreamData = try loadFixture("getstream-acelive-post.json")
+        let postClient = AceEngineClient(baseURL: URL(string: "http://127.0.0.1:51234")!) { req in
+            #expect(req.httpMethod == "POST")
+            #expect(req.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
+            return (getstreamData, makeHTTP200(req))
+        }
+        let session = try await postClient.startStream(
+            transportFileData: Data("d4:infodee".utf8),
+            filename: "sample.acelive",
+            pid: "golden-test"
+        )
+        #expect(session.infohash == "31e32a6d3f59b968104caab59fab392971f13ef9")
+        #expect(session.playbackSessionID == "2bab256916f9f0e6b4698591eba5ad4de07271cf")
+        #expect(session.isLive == false)
+        #expect(session.playbackURL.port == 51234)
+        #expect(session.statURL.port == 51234)
+        #expect(session.commandURL.port == 51234)
+
+        let ipv6Base = URL(string: "http://[::1]:54321")!
+        let rebasedIPv6 = AceEngineClient.rebase(session.statURL, onto: ipv6Base)
+        #expect(rebasedIPv6?.absoluteString.hasPrefix("http://[::1]:54321/ace/stat/") == true)
+
+        // 3. stat-prebuf.json
+        let statData = try loadFixture("stat-prebuf.json")
+        let statClient = AceEngineClient(baseURL: URL(string: "http://127.0.0.1:51234")!) { req in
+            (statData, makeHTTP200(req))
+        }
+        let stats = try await statClient.fetchStats(statURL: session.statURL)
+        #expect(stats.status == .prebuf)
+        #expect(stats.peers == 0)
+        #expect(stats.progress == 0)
+
+        // 4. command-stop.json
+        let stopData = try loadFixture("command-stop.json")
+        let stopClient = AceEngineClient(baseURL: URL(string: "http://127.0.0.1:51234")!) { req in
+            #expect(req.url?.query?.contains("method=stop") == true)
+            return (stopData, makeHTTP200(req))
+        }
+        await stopClient.stopStream(commandURL: session.commandURL)
+
+        // 5. stat-after-stop.json -> .staleSession
+        let staleData = try loadFixture("stat-after-stop.json")
+        let staleClient = AceEngineClient(baseURL: URL(string: "http://127.0.0.1:51234")!) { req in
+            (staleData, makeHTTP200(req))
+        }
+        await #expect(throws: AceEngineError.staleSession) {
+            _ = try await staleClient.fetchStats(statURL: session.statURL)
+        }
+
+        // 6. error-invalid-id.json -> .engineError("failed to load content")
+        let invalidIDData = try loadFixture("error-invalid-id.json")
+        let invalidIDClient = AceEngineClient(baseURL: URL(string: "http://127.0.0.1:51234")!) { req in
+            (invalidIDData, makeHTTP200(req))
+        }
+        await #expect(throws: AceEngineError.engineError("failed to load content")) {
+            _ = try await invalidIDClient.startStream(
+                source: .contentID("0000000000000000000000000000000000000000"),
+                pid: "bad-id"
+            )
+        }
+
+        // 7. error-missing-descriptor.json -> .engineError("missing content descriptor")
+        let missingDescData = try loadFixture("error-missing-descriptor.json")
+        let missingDescClient = AceEngineClient(baseURL: URL(string: "http://127.0.0.1:51234")!) { req in
+            (missingDescData, makeHTTP200(req))
+        }
+        await #expect(throws: AceEngineError.engineError("missing content descriptor")) {
+            _ = try await missingDescClient.startStream(
+                transportFileData: Data(),
+                filename: "empty.acelive",
+                pid: "empty"
+            )
+        }
+    }
+
     @Test("BundledVMEngineProvider fails fast when assets are missing")
     func bundledProviderReportsMissingAssets() async {
         let emptyDir = FileManager.default.temporaryDirectory

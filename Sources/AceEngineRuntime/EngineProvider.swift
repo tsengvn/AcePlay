@@ -70,81 +70,34 @@ internal enum EngineHealthProbe {
         return URLSession(configuration: config)
     }
 
-    /// Parses the Ace Stream `get_version` JSON response envelope (`result` or `response`).
-    /// Rejects non-null `"error"` fields and verifies a version string is present.
-    static func parseVersionResponse(_ data: Data) throws -> AceEngineVersion {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw EngineProviderError.healthCheckFailed("get_version returned invalid JSON")
-        }
-
-        if let errorObj = object["error"], !(errorObj is NSNull) {
-            throw EngineProviderError.healthCheckFailed("engine reported error: \(errorObj)")
-        }
-
-        guard let payload = (object["result"] as? [String: Any]) ?? (object["response"] as? [String: Any]) else {
-            throw EngineProviderError.healthCheckFailed("get_version missing result/response payload")
-        }
-
-        guard let version = payload["version"] as? String, !version.isEmpty else {
-            throw EngineProviderError.healthCheckFailed("get_version missing version string")
-        }
-
-        let platform = (payload["platform"] as? String) ?? "unknown"
-        let code: Int
-        if let intCode = payload["code"] as? Int {
-            code = intCode
-        } else if let strCode = payload["code"] as? String, let parsed = Int(strCode) {
-            code = parsed
-        } else {
-            code = 0
-        }
-
-        return AceEngineVersion(version: version, platform: platform, code: code)
-    }
-
+    /// Probes `/webui/api/service?method=get_version` via `AceCore.AceEngineClient`.
     static func fetchVersion(
         baseURL: URL,
         transport: HTTPTransport?,
         session: URLSession? = nil
     ) async throws -> AceEngineVersion {
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
-            throw EngineProviderError.healthCheckFailed("invalid base URL: \(baseURL.absoluteString)")
-        }
-        components.path = "/webui/api/service"
-        components.query = "method=get_version"
-        guard let url = components.url else {
-            throw EngineProviderError.healthCheckFailed("failed to construct get_version URL")
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 5.0
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        let data: Data
-        let response: HTTPURLResponse
+        let effectiveTransport: HTTPTransport?
         if let transport {
-            (data, response) = try await transport(request)
-        } else {
-            let activeSession = session ?? makeDirectEphemeralSession(timeoutSeconds: 5.0)
-            defer {
-                if session == nil {
-                    activeSession.invalidateAndCancel()
+            effectiveTransport = transport
+        } else if let session {
+            effectiveTransport = { request in
+                let (data, rawResponse) = try await session.data(for: request)
+                guard let httpResponse = rawResponse as? HTTPURLResponse else {
+                    throw EngineProviderError.healthCheckFailed("non-HTTP response from get_version")
                 }
+                return (data, httpResponse)
             }
-            let (rawData, rawResponse) = try await activeSession.data(for: request)
-            guard let httpResponse = rawResponse as? HTTPURLResponse else {
-                throw EngineProviderError.healthCheckFailed("non-HTTP response from get_version")
-            }
-            data = rawData
-            response = httpResponse
+        } else {
+            effectiveTransport = nil
         }
 
-        guard response.statusCode == 200 else {
-            let preview = String(data: data.prefix(256), encoding: .utf8) ?? ""
-            throw EngineProviderError.healthCheckFailed("HTTP \(response.statusCode): \(preview)")
+        let client = AceEngineClient(baseURL: baseURL, transport: effectiveTransport)
+        do {
+            return try await client.version()
+        } catch let error as EngineProviderError {
+            throw error
+        } catch {
+            throw EngineProviderError.healthCheckFailed(error.localizedDescription)
         }
-
-        return try parseVersionResponse(data)
     }
 }

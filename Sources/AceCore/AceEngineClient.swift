@@ -39,8 +39,8 @@ public final class AceEngineClient: Sendable {
         if let errorMessage = envelope.error, !errorMessage.isEmpty {
             throw Self.mapEngineError(errorMessage)
         }
-        guard let result = envelope.result else {
-            throw AceEngineError.decodingError("Missing 'result' in get_version response")
+        guard let result = envelope.result, !result.version.isEmpty else {
+            throw AceEngineError.decodingError("Missing 'result' or empty 'version' in get_version response")
         }
         return result
     }
@@ -154,8 +154,8 @@ public final class AceEngineClient: Sendable {
     public static func rebase(_ url: URL, onto baseURL: URL) -> URL? {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let baseComponents = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
-              let baseHost = baseComponents.host,
-              !baseHost.isEmpty
+              let baseEncodedHost = baseComponents.percentEncodedHost,
+              !baseEncodedHost.isEmpty
         else {
             return nil
         }
@@ -163,7 +163,7 @@ public final class AceEngineClient: Sendable {
         components.scheme = "http"
         components.user = nil
         components.password = nil
-        components.host = baseHost
+        components.percentEncodedHost = baseEncodedHost
         components.port = baseComponents.port
         return components.url
     }
@@ -172,14 +172,15 @@ public final class AceEngineClient: Sendable {
 
     private func makeEndpointURL(path: String, percentEncodedQuery: String) throws -> URL {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
-              let host = components.host,
-              !host.isEmpty
+              let encodedHost = components.percentEncodedHost,
+              !encodedHost.isEmpty
         else {
             throw AceEngineError.invalidURL
         }
         components.scheme = "http"
         components.user = nil
         components.password = nil
+        components.percentEncodedHost = encodedHost
         components.path = path
         components.percentEncodedQuery = percentEncodedQuery
         components.fragment = nil
