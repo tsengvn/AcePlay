@@ -15,6 +15,23 @@ public enum AceParseError: Error, LocalizedError, Sendable, Equatable {
     case unsupportedScheme(String)
     case invalidRemoteHost(String)
     case invalidTransportData(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyInput:
+            return "Stream input is empty."
+        case .invalidContentID(let detail):
+            return "Invalid Ace Stream content ID or infohash: \(detail)"
+        case .invalidMagnet(let detail):
+            return "Invalid magnet URI: \(detail)"
+        case .unsupportedScheme(let scheme):
+            return "Unsupported URL scheme: \(scheme)"
+        case .invalidRemoteHost(let host):
+            return "Invalid remote host: \(host)"
+        case .invalidTransportData(let detail):
+            return "Invalid transport data: \(detail)"
+        }
+    }
 }
 
 public struct AceEngineVersion: Sendable, Equatable, Codable {
@@ -97,6 +114,26 @@ public enum AceEngineError: Error, LocalizedError, Sendable, Equatable {
     case engineError(String)
     case decodingError(String)
     case staleSession
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return "Invalid Ace Stream engine URL."
+        case .networkError(let message):
+            return "Network error communicating with Ace Stream engine: \(message)"
+        case .httpStatus(let code, let body):
+            if body.isEmpty {
+                return "Ace Stream engine returned HTTP \(code)."
+            }
+            return "Ace Stream engine returned HTTP \(code): \(body)"
+        case .engineError(let message):
+            return "Ace Stream engine error: \(message)"
+        case .decodingError(let message):
+            return "Failed to decode Ace Stream engine response: \(message)"
+        case .staleSession:
+            return "Playback session is no longer active."
+        }
+    }
 }
 
 public typealias HTTPTransport = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
