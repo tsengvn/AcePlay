@@ -158,4 +158,22 @@ struct AirPlayCastControllerTests {
         #expect(!message.isEmpty)
         controller.disarm()
     }
+
+    @Test("disarm clears currentItem, keeps allowsExternalPlayback enabled, and resets isExternalPlaybackActive")
+    @MainActor
+    func disarmClearsItemAndResetsExternalPlaybackState() throws {
+        let controller = AirPlayCastController()
+        controller.armStandby()
+        let standbyURL = try #require(controller.standbyFileURL)
+        controller.startCasting(hlsURL: standbyURL)
+        #expect(controller.avPlayer.currentItem != nil)
+        #expect(controller.isCasting == true)
+
+        controller.disarm()
+        #expect(controller.avPlayer.currentItem == nil)
+        #expect(controller.avPlayer.allowsExternalPlayback == true)
+        #expect(controller.isExternalPlaybackActive == false)
+        #expect(controller.isCasting == false)
+        #expect(controller.isStandbyArmed == false)
+    }
 }

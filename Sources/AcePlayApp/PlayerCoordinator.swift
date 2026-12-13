@@ -907,7 +907,14 @@ public final class PlayerCoordinator {
                                         pid: UUID().uuidString,
                                         preferredAudioLanguage: preferredAirPlayAudioLanguage()
                                     )
-                                    guard myGen == streamGeneration, !Task.isCancelled else { return }
+                                    guard myGen == streamGeneration, !Task.isCancelled else {
+                                        if activeSession == nil && uiMode != .playing && uiMode != .booting {
+                                            Task.detached {
+                                                await client.stopStream(commandURL: castSession.commandURL)
+                                            }
+                                        }
+                                        return
+                                    }
                                     activeSession = castSession
                                 }
                                 guard let lanHLSURL = proxy.proxyURL(for: castSession.playbackURL) else {
@@ -1469,6 +1476,8 @@ public final class PlayerCoordinator {
                 return
             }
 
+            reconnectTask?.cancel()
+            reconnectTask = nil
             airPlayTransitionTask?.cancel()
             isAirPlayActive = true
             isTrackPopoverOpen = false
@@ -1497,6 +1506,11 @@ public final class PlayerCoordinator {
                           self.uiMode == .playing,
                           self.isAirPlayActive
                     else {
+                        if self.activeSession == nil && self.uiMode != .playing && self.uiMode != .booting {
+                            Task.detached {
+                                await client.stopStream(commandURL: hlsSession.commandURL)
+                            }
+                        }
                         return
                     }
                     guard let lanHLSURL = proxy.proxyURL(for: hlsSession.playbackURL) else {
@@ -1511,13 +1525,16 @@ public final class PlayerCoordinator {
                     guard myGen == self.streamGeneration, !Task.isCancelled, self.isAirPlayActive else {
                         return
                     }
-                    self.fallbackFromAirPlayToLocal(notice: "AirPlay failed — \(error.localizedDescription)")
+                    self.fallbackFromAirPlayToLocal(
+                        notice: "AirPlay failed — \(error.localizedDescription)",
+                        rearmStandby: false
+                    )
                 }
             }
         } else {
             guard isAirPlayActive else { return }
             if uiMode == .playing {
-                fallbackFromAirPlayToLocal(notice: nil)
+                fallbackFromAirPlayToLocal(notice: nil, rearmStandby: true)
             } else {
                 stopAirPlayCastingAndProxy(rearmStandby: false)
             }
@@ -1526,10 +1543,15 @@ public final class PlayerCoordinator {
 
     private func handleAirPlayPlaybackFailed() {
         guard isAirPlayActive, uiMode == .playing else { return }
-        fallbackFromAirPlayToLocal(notice: "AirPlay failed — check Local Network / Firewall settings")
+        fallbackFromAirPlayToLocal(
+            notice: "AirPlay failed — check Local Network / Firewall settings",
+            rearmStandby: false
+        )
     }
 
-    private func fallbackFromAirPlayToLocal(notice: String?) {
+    private func fallbackFromAirPlayToLocal(notice: String?, rearmStandby: Bool) {
+        reconnectTask?.cancel()
+        reconnectTask = nil
         airPlayTransitionTask?.cancel()
 
         let myGen = streamGeneration
@@ -1557,10 +1579,15 @@ public final class PlayerCoordinator {
                 do {
                     let mpvSession = try await client.startStream(source: mpvSource, pid: UUID().uuidString)
                     guard myGen == self.streamGeneration, !Task.isCancelled, self.uiMode == .playing else {
+                        if self.activeSession == nil && self.uiMode != .playing && self.uiMode != .booting {
+                            Task.detached {
+                                await client.stopStream(commandURL: mpvSession.commandURL)
+                            }
+                        }
                         return
                     }
                     self.activeSession = mpvSession
-                    self.stopAirPlayCastingAndProxy(rearmStandby: true, cancelTransitionTask: false)
+                    self.stopAirPlayCastingAndProxy(rearmStandby: rearmStandby, cancelTransitionTask: false)
                     self.player.setOptions(
                         deinterlaceMode: self.settings.deinterlaceMode,
                         audioLang: self.settings.defaultAudioLang,
@@ -1601,14 +1628,20 @@ public final class PlayerCoordinator {
     }
 
     private func reloadActivePlayback(session: AceStreamSession) {
-        if isAirPlayActive || airPlayController.isExternalPlaybackActive {
+        if isAirPlayActive {
+            guard session.playbackURL.path.lowercased().hasSuffix(".m3u8") else {
+                return
+            }
             if let baseURL = engineBaseURL,
                let proxy = try? ensureAirPlayProxy(engineBaseURL: baseURL),
                let lanHLSURL = proxy.proxyURL(for: session.playbackURL) {
                 currentAirPlayHLSURL = lanHLSURL
                 airPlayController.startCasting(hlsURL: lanHLSURL)
             } else {
-                fallbackFromAirPlayToLocal(notice: "AirPlay failed — check Local Network / Firewall settings")
+                fallbackFromAirPlayToLocal(
+                    notice: "AirPlay failed — check Local Network / Firewall settings",
+                    rearmStandby: false
+                )
             }
         } else {
             player.load(url: session.playbackURL)
