@@ -14,6 +14,19 @@ AcePlay is a native macOS 14+ Ace Stream player. Everything runs inside the app 
 - English and Vietnamese (`Tiếng Việt`): full English and Vietnamese interface, preferred audio and subtitle languages, and live track switching.
 - Menu bar icon and VLC option: icon-only menu bar shortcut with engine status in the menu and one-click open in VLC.
 
+## Download and open on macOS
+
+Pre-built `.zip` releases for Apple Silicon Macs (macOS 14+) are on GitHub Releases, and the latest builds are under GitHub Actions.
+
+1. Download the `.zip` file, unzip it, and drag `AcePlay.app` to `/Applications`.
+2. Because the app is self-signed, macOS blocks downloaded copies the first time you open them. Open Terminal and run:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/AcePlay.app && open /Applications/AcePlay.app
+```
+
+If you also downloaded `run-unquarantined.sh` from the release page, you can run `bash ~/Downloads/run-unquarantined.sh` instead. In a source checkout, that helper is at `./Scripts/run-unquarantined.sh`.
+
 ## Screenshots
 
 ### Quick Switcher (`⌘K`)
