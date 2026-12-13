@@ -114,12 +114,20 @@ private final class MockUpstreamHTTPServer: @unchecked Sendable {
             _ = Darwin.shutdown(fd, SHUT_RDWR)
             _ = Darwin.close(fd)
         }
+        var tv = timeval(tv_sec: 15, tv_usec: 0)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
         var data = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
         let terminator = Data("\r\n\r\n".utf8)
         while data.count < 16384 {
             let n = Darwin.read(fd, &buf, buf.count)
-            if n <= 0 { break }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
             data.append(buf, count: n)
             if data.range(of: terminator) != nil { break }
         }
@@ -157,7 +165,11 @@ private final class MockUpstreamHTTPServer: @unchecked Sendable {
             var sent = 0
             while sent < rawBuf.count {
                 let n = Darwin.write(fd, base.advanced(by: sent), rawBuf.count - sent)
-                if n <= 0 { break }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 { break }
                 sent += n
             }
         }
@@ -165,13 +177,25 @@ private final class MockUpstreamHTTPServer: @unchecked Sendable {
 }
 
 private enum RawProxyHTTPClient {
-    struct RawResponse {
+    struct RawResponse: Sendable {
         let statusCode: Int
         let headers: [String: String]
         let body: Data
     }
 
-    static func send(port: UInt16, rawRequest: String) throws -> RawResponse {
+    static func send(port: UInt16, rawRequest: String) async throws -> RawResponse {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    continuation.resume(returning: try sendSync(port: port, rawRequest: rawRequest))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func sendSync(port: UInt16, rawRequest: String) throws -> RawResponse {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -180,8 +204,9 @@ private enum RawProxyHTTPClient {
 
         var one: Int32 = 1
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        var tv = timeval(tv_sec: 15, tv_usec: 0)
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -204,7 +229,11 @@ private enum RawProxyHTTPClient {
             var sent = 0
             while sent < rawBuf.count {
                 let n = Darwin.write(fd, base.advanced(by: sent), rawBuf.count - sent)
-                if n <= 0 { break }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 { break }
                 sent += n
             }
         }
@@ -244,10 +273,10 @@ private enum RawProxyHTTPClient {
     }
 }
 
-@Suite("AirPlayLANProxy Tests")
+@Suite("AirPlayLANProxy Tests", .serialized)
 struct AirPlayLANProxyTests {
     @Test("Rejects wrong tokens (403), path traversal (400), non-whitelisted paths (404), and disallowed methods (405) without hitting upstream")
-    func rejectsUnauthorizedAndTraversalRequests() throws {
+    func rejectsUnauthorizedAndTraversalRequests() async throws {
         let upstream = try MockUpstreamHTTPServer { _ in
             MockHTTPResponse(status: 200, reason: "OK", headers: [], body: Data("secret".utf8))
         }
@@ -267,7 +296,7 @@ struct AirPlayLANProxyTests {
             "/\(token.dropLast())/ace/r/abc/def.m3u8",
             "/",
         ] {
-            let res = try RawProxyHTTPClient.send(
+            let res = try await RawProxyHTTPClient.send(
                 port: proxy.port,
                 rawRequest: "GET \(badTokenTarget) HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
             )
@@ -290,7 +319,7 @@ struct AirPlayLANProxyTests {
             "/\(token)/ace/m/index\u{007f}.m3u8",
         ]
         for target in traversalTargets {
-            let res = try RawProxyHTTPClient.send(
+            let res = try await RawProxyHTTPClient.send(
                 port: proxy.port,
                 rawRequest: "GET \(target) HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
             )
@@ -305,7 +334,7 @@ struct AirPlayLANProxyTests {
             "/\(token)/ace/manifest.m3u8/extra",
         ]
         for path in disallowedPaths {
-            let res = try RawProxyHTTPClient.send(
+            let res = try await RawProxyHTTPClient.send(
                 port: proxy.port,
                 rawRequest: "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
             )
@@ -313,7 +342,7 @@ struct AirPlayLANProxyTests {
         }
 
         for method in ["POST", "PUT", "DELETE", "OPTIONS"] {
-            let res = try RawProxyHTTPClient.send(
+            let res = try await RawProxyHTTPClient.send(
                 port: proxy.port,
                 rawRequest: "\(method) /\(token)/ace/manifest.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
             )
@@ -376,7 +405,7 @@ struct AirPlayLANProxyTests {
     }
 
     @Test("Translates HEAD to upstream GET across playlists, redirects, and binary segments without returning body bytes")
-    func translatesHeadToUpstreamGet() throws {
+    func translatesHeadToUpstreamGet() async throws {
         let binaryPayload = Data(repeating: 0x47, count: 128 * 1024)
         let upstream = try MockUpstreamHTTPServer { req in
             if req.method == "HEAD" {
@@ -417,7 +446,7 @@ struct AirPlayLANProxyTests {
         proxy.start()
         defer { proxy.stop() }
 
-        let headRedirect = try RawProxyHTTPClient.send(
+        let headRedirect = try await RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "HEAD /\(token)/ace/r/abc/sid.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         )
@@ -425,7 +454,7 @@ struct AirPlayLANProxyTests {
         #expect(headRedirect.body.isEmpty)
         #expect(headRedirect.headers["location"] == "http://127.0.0.1:\(proxy.port)/\(token)/ace/m/abc/index.m3u8")
 
-        let headPlaylist = try RawProxyHTTPClient.send(
+        let headPlaylist = try await RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "HEAD /\(token)/ace/m/abc/index.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         )
@@ -434,7 +463,7 @@ struct AirPlayLANProxyTests {
         let expectedRewritten = "#EXTM3U\n#EXTINF:4.0,\nhttp://127.0.0.1:\(proxy.port)/\(token)/ace/c/abc/seg0.ts\n"
         #expect(headPlaylist.headers["content-length"] == "\(expectedRewritten.utf8.count)")
 
-        let headSegment = try RawProxyHTTPClient.send(
+        let headSegment = try await RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "HEAD /\(token)/ace/c/abc/seg0.ts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         )
@@ -450,7 +479,7 @@ struct AirPlayLANProxyTests {
     }
 
     @Test("Rewrites 301/302/307 Location headers and .m3u8 plain and #EXT-X-* URI attributes across local and remote hosts")
-    func rewritesRedirectLocationAndM3U8URIs() throws {
+    func rewritesRedirectLocationAndM3U8URIs() async throws {
         let upstream = try MockUpstreamHTTPServer { req in
             if req.target == "/ace/r/hash1/sid1.m3u8" {
                 return MockHTTPResponse(
@@ -501,28 +530,28 @@ struct AirPlayLANProxyTests {
         proxy.start()
         defer { proxy.stop() }
 
-        let redirectRes = try RawProxyHTTPClient.send(
+        let redirectRes = try await RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "GET /\(token)/ace/r/hash1/sid1.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         )
         #expect(redirectRes.statusCode == 302)
         #expect(redirectRes.headers["location"] == "http://127.0.0.1:\(proxy.port)/\(token)/ace/m/hash1/index.m3u8?s=1")
 
-        let rootRelRedirect = try RawProxyHTTPClient.send(
+        let rootRelRedirect = try await RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "GET /\(token)/ace/r/hash1/rootrel.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         )
         #expect(rootRelRedirect.statusCode == 307)
         #expect(rootRelRedirect.headers["location"] == "http://127.0.0.1:\(proxy.port)/\(token)/hls/m/hash1/sess/0/index.m3u8?v=2")
 
-        let manifestRes = try RawProxyHTTPClient.send(
+        let manifestRes = try await RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "GET /\(token)/ace/manifest.m3u8?infohash=hash1&transcode_audio=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         )
         #expect(manifestRes.statusCode == 200)
         #expect(upstream.receivedRequests.last?.target == "/ace/manifest.m3u8?infohash=hash1&transcode_audio=1")
 
-        let playlistRes = try RawProxyHTTPClient.send(
+        let playlistRes = try await RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "GET /\(token)/ace/m/hash1/index.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         )
@@ -535,7 +564,7 @@ struct AirPlayLANProxyTests {
         #expect(bodyText.contains("\nhttp://127.0.0.1:\(proxy.port)/\(token)/ace/c/hash1/1.ts\n"))
         #expect(bodyText.contains("\nseg2.ts"))
 
-        let missingRes = try RawProxyHTTPClient.send(
+        let missingRes = try await RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "GET /\(token)/ace/m/hash1/missing.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         )
@@ -569,7 +598,7 @@ struct AirPlayLANProxyTests {
     }
 
     @Test("Streams multi-chunk binary .ts segments and forwards Range / 206 Partial Content")
-    func streamsBinarySegmentsAndRange206() throws {
+    func streamsBinarySegmentsAndRange206() async throws {
         // 192 KB deterministic pattern (3x 64 KB chunks)
         let fullSegment = Data((0..<(192 * 1024)).map { UInt8($0 & 0xFF) })
 
@@ -610,14 +639,14 @@ struct AirPlayLANProxyTests {
         proxy.start()
         defer { proxy.stop() }
 
-        let fullRes = try RawProxyHTTPClient.send(
+        let fullRes = try await RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "GET /\(token)/ace/c/hash/seg0.ts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         )
         #expect(fullRes.statusCode == 200)
         #expect(fullRes.body == fullSegment)
 
-        let rangeRes = try RawProxyHTTPClient.send(
+        let rangeRes = try await RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "GET /\(token)/ace/c/hash/seg0.ts HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-65535\r\n\r\n"
         )
@@ -687,7 +716,7 @@ struct AirPlayLANProxyTests {
         proxy.start()
         defer { proxy.stop() }
 
-        let badGateway = try RawProxyHTTPClient.send(
+        let badGateway = try await RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "GET /\(token)/ace/c/hash/seg0.ts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         )
@@ -717,9 +746,13 @@ struct AirPlayLANProxyTests {
             heldFDs.append(fd)
         }
 
-        try await Task.sleep(for: .milliseconds(75))
+        let deadline = Date().addingTimeInterval(3.0)
+        while proxy.activeConnectionCountForTesting < 16 && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(proxy.activeConnectionCountForTesting == 16)
 
-        let overflowRes = try RawProxyHTTPClient.send(
+        let overflowRes = try await RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "GET /\(token)/ace/c/hash/seg0.ts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         )

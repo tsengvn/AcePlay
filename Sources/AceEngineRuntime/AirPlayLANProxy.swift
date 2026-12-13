@@ -24,7 +24,24 @@ internal struct NetworkInterfaceCandidate: Sendable, Equatable {
     let flags: UInt32
 }
 
-private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private final class ProxySessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var handlers: [Int: ClientUpstreamHandler] = [:]
+
+    func register(_ handler: ClientUpstreamHandler, for taskIdentifier: Int) {
+        lock.withLock {
+            handlers[taskIdentifier] = handler
+        }
+    }
+
+    private func handler(for task: URLSessionTask) -> ClientUpstreamHandler? {
+        lock.withLock { handlers[task.taskIdentifier] }
+    }
+
+    private func removeHandler(for task: URLSessionTask) -> ClientUpstreamHandler? {
+        lock.withLock { handlers.removeValue(forKey: task.taskIdentifier) }
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -34,6 +51,368 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
     ) {
         completionHandler(nil)
     }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let handler = handler(for: dataTask) else {
+            completionHandler(.cancel)
+            return
+        }
+        handler.didReceive(response: response, task: dataTask, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let handler = handler(for: dataTask) else {
+            dataTask.cancel()
+            return
+        }
+        handler.didReceive(data: data, task: dataTask)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let handler = removeHandler(for: task) else {
+            return
+        }
+        handler.didComplete(error: error)
+    }
+
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        let remaining = lock.withLock { () -> [ClientUpstreamHandler] in
+            let values = Array(handlers.values)
+            handlers.removeAll()
+            return values
+        }
+        for handler in remaining {
+            handler.didInvalidateSession()
+        }
+    }
+}
+
+private final class ClientUpstreamHandler: @unchecked Sendable {
+    private enum Mode {
+        case pending
+        case playlist(statusCode: Int, reason: String, contentType: String, acceptRanges: String?, buffer: Data)
+        case streaming
+        case finished
+    }
+
+    private weak var proxy: AirPlayLANProxy?
+    private let request: AirPlayLANProxy.ParsedClientRequest
+    private let clientFD: Int32
+    private let advertisedIP: String
+    private let boundPort: UInt16
+    private let token: String
+    private let engineHost: String
+    private let enginePort: Int
+    private let writeQueue: DispatchQueue
+
+    private var mode: Mode = .pending
+    private let backpressureLock = NSLock()
+    private var pendingWriteBytes = 0
+    private var isTaskSuspended = false
+    private var writeFailed = false
+
+    init(
+        proxy: AirPlayLANProxy,
+        request: AirPlayLANProxy.ParsedClientRequest,
+        clientFD: Int32,
+        advertisedIP: String,
+        boundPort: UInt16,
+        token: String,
+        engineHost: String,
+        enginePort: Int
+    ) {
+        self.proxy = proxy
+        self.request = request
+        self.clientFD = clientFD
+        self.advertisedIP = advertisedIP
+        self.boundPort = boundPort
+        self.token = token
+        self.engineHost = engineHost
+        self.enginePort = enginePort
+        self.writeQueue = DispatchQueue(label: "AcePlay.AirPlayLANProxy.write.\(clientFD)")
+    }
+
+    func didReceive(
+        response: URLResponse,
+        task: URLSessionDataTask,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let proxy, !proxy.isProxyStopped else {
+            mode = .finished
+            completionHandler(.cancel)
+            return
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            mode = .finished
+            let fd = clientFD
+            writeQueue.async {
+                _ = AirPlayLANProxy.writeAll(fd: fd, data: AirPlayLANProxy.simpleResponse(status: 502, reason: "Bad Gateway"))
+            }
+            completionHandler(.cancel)
+            return
+        }
+
+        let statusCode = httpResponse.statusCode
+        let reason = HTTPURLResponse.localizedString(forStatusCode: statusCode)
+
+        if AirPlayLANProxy.redirectStatusCodes.contains(statusCode) {
+            mode = .finished
+            var headers: [(String, String)] = []
+            if let location = httpResponse.value(forHTTPHeaderField: "Location") {
+                let rewritten = AirPlayLANProxy.rewriteURI(
+                    location,
+                    advertisedIP: advertisedIP,
+                    proxyPort: boundPort,
+                    token: token,
+                    engineHost: engineHost,
+                    enginePort: enginePort
+                )
+                headers.append(("Location", rewritten))
+            }
+            headers.append(("Content-Length", "0"))
+            headers.append(("Connection", "close"))
+            let headerData = AirPlayLANProxy.buildHeaderBlock(status: statusCode, reason: reason, headers: headers)
+            let fd = clientFD
+            writeQueue.async {
+                _ = AirPlayLANProxy.writeAll(fd: fd, data: headerData)
+            }
+            completionHandler(.cancel)
+            return
+        }
+
+        let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type") ?? ""
+        let isPlaylist = (200..<300).contains(statusCode)
+            && (request.upstreamPath.lowercased().hasSuffix(".m3u8")
+                || contentType.lowercased().contains("mpegurl"))
+
+        if isPlaylist {
+            var buffer = Data()
+            buffer.reserveCapacity(4096)
+            mode = .playlist(
+                statusCode: statusCode,
+                reason: reason,
+                contentType: contentType,
+                acceptRanges: httpResponse.value(forHTTPHeaderField: "Accept-Ranges"),
+                buffer: buffer
+            )
+            completionHandler(.allow)
+            return
+        }
+
+        var headers: [(String, String)] = []
+        if !contentType.isEmpty {
+            headers.append(("Content-Type", contentType))
+        }
+        if let contentLength = httpResponse.value(forHTTPHeaderField: "Content-Length") {
+            headers.append(("Content-Length", contentLength))
+        }
+        if let contentRange = httpResponse.value(forHTTPHeaderField: "Content-Range") {
+            headers.append(("Content-Range", contentRange))
+        }
+        if let acceptRanges = httpResponse.value(forHTTPHeaderField: "Accept-Ranges") {
+            headers.append(("Accept-Ranges", acceptRanges))
+        }
+        if let cacheControl = httpResponse.value(forHTTPHeaderField: "Cache-Control") {
+            headers.append(("Cache-Control", cacheControl))
+        }
+        headers.append(("Connection", "close"))
+
+        let headerBlock = AirPlayLANProxy.buildHeaderBlock(status: statusCode, reason: reason, headers: headers)
+        let fd = clientFD
+
+        if request.isHEAD {
+            mode = .finished
+            writeQueue.async {
+                _ = AirPlayLANProxy.writeAll(fd: fd, data: headerBlock)
+            }
+            completionHandler(.cancel)
+            return
+        }
+
+        mode = .streaming
+        writeQueue.async {
+            if !AirPlayLANProxy.writeAll(fd: fd, data: headerBlock) {
+                self.markWriteFailed(task: task)
+            }
+        }
+        completionHandler(.allow)
+    }
+
+    func didReceive(data: Data, task: URLSessionDataTask) {
+        guard let proxy, !proxy.isProxyStopped else {
+            mode = .finished
+            cancelTask(task)
+            return
+        }
+
+        switch mode {
+        case .playlist(let statusCode, let reason, let contentType, let acceptRanges, var buffer):
+            buffer.append(data)
+            if buffer.count > AirPlayLANProxy.maxPlaylistBytes {
+                mode = .finished
+                let fd = clientFD
+                writeQueue.async {
+                    _ = AirPlayLANProxy.writeAll(fd: fd, data: AirPlayLANProxy.simpleResponse(status: 502, reason: "Bad Gateway"))
+                }
+                task.cancel()
+                return
+            }
+            mode = .playlist(
+                statusCode: statusCode,
+                reason: reason,
+                contentType: contentType,
+                acceptRanges: acceptRanges,
+                buffer: buffer
+            )
+
+        case .streaming:
+            guard !hasWriteFailed() else {
+                mode = .finished
+                cancelTask(task)
+                return
+            }
+            let chunkBytes = data.count
+            backpressureLock.withLock {
+                pendingWriteBytes += chunkBytes
+                if !isTaskSuspended && !writeFailed && pendingWriteBytes >= AirPlayLANProxy.maxPendingWriteBytes {
+                    isTaskSuspended = true
+                    task.suspend()
+                }
+            }
+
+            let fd = clientFD
+            writeQueue.async {
+                let stopped = self.proxy?.isProxyStopped ?? true
+                if !stopped && !self.hasWriteFailed() {
+                    if !AirPlayLANProxy.writeAll(fd: fd, data: data) {
+                        self.markWriteFailed(task: task)
+                    }
+                }
+                self.backpressureLock.withLock {
+                    self.pendingWriteBytes = max(0, self.pendingWriteBytes - chunkBytes)
+                    if self.isTaskSuspended && !self.writeFailed
+                        && self.pendingWriteBytes <= AirPlayLANProxy.resumePendingWriteBytes
+                    {
+                        self.isTaskSuspended = false
+                        task.resume()
+                    }
+                }
+            }
+
+        case .pending, .finished:
+            break
+        }
+    }
+
+    func didComplete(error: Error?) {
+        let currentMode = mode
+        mode = .finished
+        let fd = clientFD
+
+        switch currentMode {
+        case .playlist(let statusCode, let reason, let contentType, let acceptRanges, let buffer):
+            if error == nil, let proxy, !proxy.isProxyStopped {
+                let text = String(data: buffer, encoding: .utf8)
+                    ?? String(data: buffer, encoding: .isoLatin1)
+                    ?? ""
+                let rewrittenText = AirPlayLANProxy.rewriteM3U8Playlist(
+                    text,
+                    advertisedIP: advertisedIP,
+                    proxyPort: boundPort,
+                    token: token,
+                    engineHost: engineHost,
+                    enginePort: enginePort
+                )
+                let rewrittenData = Data(rewrittenText.utf8)
+
+                var headers: [(String, String)] = [
+                    ("Content-Type", contentType.isEmpty ? "application/vnd.apple.mpegurl" : contentType),
+                    ("Content-Length", "\(rewrittenData.count)"),
+                    ("Cache-Control", "no-cache"),
+                    ("Connection", "close"),
+                ]
+                if let acceptRanges {
+                    headers.append(("Accept-Ranges", acceptRanges))
+                }
+                let headerBlock = AirPlayLANProxy.buildHeaderBlock(status: statusCode, reason: reason, headers: headers)
+                let isHEAD = request.isHEAD
+                writeQueue.async {
+                    if AirPlayLANProxy.writeAll(fd: fd, data: headerBlock), !isHEAD, !rewrittenData.isEmpty {
+                        _ = AirPlayLANProxy.writeAll(fd: fd, data: rewrittenData)
+                    }
+                    self.finish()
+                }
+            } else if error != nil, let proxy, !proxy.isProxyStopped {
+                writeQueue.async {
+                    _ = AirPlayLANProxy.writeAll(fd: fd, data: AirPlayLANProxy.simpleResponse(status: 502, reason: "Bad Gateway"))
+                    self.finish()
+                }
+            } else {
+                writeQueue.async {
+                    self.finish()
+                }
+            }
+
+        case .pending:
+            if let proxy, !proxy.isProxyStopped {
+                writeQueue.async {
+                    _ = AirPlayLANProxy.writeAll(fd: fd, data: AirPlayLANProxy.simpleResponse(status: 502, reason: "Bad Gateway"))
+                    self.finish()
+                }
+            } else {
+                writeQueue.async {
+                    self.finish()
+                }
+            }
+
+        case .streaming, .finished:
+            writeQueue.async {
+                self.finish()
+            }
+        }
+    }
+
+    func didInvalidateSession() {
+        mode = .finished
+        writeQueue.async {
+            self.finish()
+        }
+    }
+
+    private func hasWriteFailed() -> Bool {
+        backpressureLock.withLock { writeFailed }
+    }
+
+    private func markWriteFailed(task: URLSessionDataTask) {
+        backpressureLock.withLock {
+            writeFailed = true
+            if isTaskSuspended {
+                isTaskSuspended = false
+                task.resume()
+            }
+        }
+        task.cancel()
+    }
+
+    private func cancelTask(_ task: URLSessionDataTask) {
+        backpressureLock.withLock {
+            if isTaskSuspended {
+                isTaskSuspended = false
+                task.resume()
+            }
+        }
+        task.cancel()
+    }
+
+    private func finish() {
+        proxy?.finishClient(clientFD: clientFD)
+    }
 }
 
 public final class AirPlayLANProxy: @unchecked Sendable {
@@ -42,10 +421,12 @@ public final class AirPlayLANProxy: @unchecked Sendable {
     }()
 
     private static let maxHeaderBytes = 16 * 1024
-    private static let maxPlaylistBytes = 4 * 1024 * 1024
-    private static let streamChunkSize = 64 * 1024
+    fileprivate static let maxPlaylistBytes = 4 * 1024 * 1024
+    fileprivate static let maxPendingWriteBytes = 512 * 1024
+    fileprivate static let resumePendingWriteBytes = 128 * 1024
     private static let maxConcurrentClients = 16
-    private static let headerTimeoutSeconds = 5
+    private static let headerTimeoutSeconds = 15
+    private static let clientWriteTimeoutSeconds = 15
 
     public let engineBaseURL: URL
     public let token: String
@@ -61,7 +442,8 @@ public final class AirPlayLANProxy: @unchecked Sendable {
     private let boundPort: UInt16
 
     private let urlSession: URLSession
-    private let redirectDelegate: NoRedirectDelegate
+    private let sessionDelegate: ProxySessionDelegate
+    private let sessionDelegateQueue: OperationQueue
     private let ioQueue = DispatchQueue(label: "AcePlay.AirPlayLANProxy.io", attributes: .concurrent)
 
     private let stateLock = NSLock()
@@ -69,12 +451,16 @@ public final class AirPlayLANProxy: @unchecked Sendable {
     private var isStopped = false
     private var acceptThread: Thread?
     private var activeFDs: Set<Int32> = []
-    private var activeTasks: [Int32: Task<Void, Never>] = [:]
+    private var activeTasks: [Int32: URLSessionDataTask] = [:]
     private var activeClientCount = 0
     private let activeConnectionsGroup = DispatchGroup()
 
     public var port: UInt16 {
         boundPort
+    }
+
+    internal var activeConnectionCountForTesting: Int {
+        stateLock.withLock { activeClientCount }
     }
 
     public init(
@@ -169,7 +555,10 @@ public final class AirPlayLANProxy: @unchecked Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
 
-        let delegate = NoRedirectDelegate()
+        let delegate = ProxySessionDelegate()
+        let delegateQueue = OperationQueue()
+        delegateQueue.name = "AcePlay.AirPlayLANProxy.urlsession"
+        delegateQueue.maxConcurrentOperationCount = 1
 
         self.engineBaseURL = engineBaseURL
         self.engineHost = host
@@ -181,8 +570,9 @@ public final class AirPlayLANProxy: @unchecked Sendable {
         self.wakeReadFD = wakeFDs[0]
         self.wakeWriteFD = wakeFDs[1]
         self.boundPort = UInt16(bigEndian: boundAddr.sin_port)
-        self.redirectDelegate = delegate
-        self.urlSession = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        self.sessionDelegate = delegate
+        self.sessionDelegateQueue = delegateQueue
+        self.urlSession = URLSession(configuration: configuration, delegate: delegate, delegateQueue: delegateQueue)
     }
 
     deinit {
@@ -300,6 +690,7 @@ public final class AirPlayLANProxy: @unchecked Sendable {
             Self.setNoSigPipe(clientFD)
             var noDelay: Int32 = 1
             _ = Darwin.setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
+            Self.setWriteTimeout(clientFD, seconds: Self.clientWriteTimeoutSeconds)
 
             stateLock.lock()
             if isStopped {
@@ -319,51 +710,40 @@ public final class AirPlayLANProxy: @unchecked Sendable {
             activeFDs.insert(clientFD)
             let group = activeConnectionsGroup
             group.enter()
+            stateLock.unlock()
 
-            let task = Task.detached(priority: .userInitiated) { [weak self] in
+            ioQueue.async { [weak self] in
                 guard let self else {
+                    _ = Darwin.shutdown(clientFD, SHUT_RDWR)
                     _ = Darwin.close(clientFD)
                     group.leave()
                     return
                 }
-                await self.handleClient(clientFD: clientFD)
+                self.handleClient(clientFD: clientFD)
             }
-            activeTasks[clientFD] = task
-            stateLock.unlock()
         }
     }
 
     // MARK: - Client Handling
 
-    private func handleClient(clientFD: Int32) async {
-        defer {
-            stateLock.withLock {
-                activeTasks.removeValue(forKey: clientFD)
-                activeFDs.remove(clientFD)
-                activeClientCount = max(0, activeClientCount - 1)
-            }
-            _ = Darwin.shutdown(clientFD, SHUT_RDWR)
-            _ = Darwin.close(clientFD)
-            activeConnectionsGroup.leave()
-        }
-
-        // Advertise the exact local IPv4 interface the peer connected to so multi-NIC Macs always route back cleanly.
+    private func handleClient(clientFD: Int32) {
         let advertisedIP = Self.localIPv4(for: clientFD) ?? lanIP
 
-        guard let rawHeaderData = await readRequestHeaders(from: clientFD) else {
+        guard let rawHeaderData = readRequestHeaders(from: clientFD) else {
+            finishClient(clientFD: clientFD)
             return
         }
 
         switch Self.parseAndValidateRequest(rawHeaderData, expectedToken: token) {
         case .rejected(let status, let reason, let extraHeaders):
-            _ = await writeAllAsync(
+            _ = Self.writeAll(
                 fd: clientFD,
                 data: Self.simpleResponse(status: status, reason: reason, extraHeaders: extraHeaders)
             )
-            return
+            finishClient(clientFD: clientFD)
 
         case .valid(let parsed):
-            await forwardToUpstream(
+            forwardToUpstream(
                 parsed,
                 clientFD: clientFD,
                 advertisedIP: advertisedIP
@@ -371,11 +751,26 @@ public final class AirPlayLANProxy: @unchecked Sendable {
         }
     }
 
+    fileprivate func finishClient(clientFD: Int32) {
+        let shouldClose: Bool = stateLock.withLock {
+            activeTasks.removeValue(forKey: clientFD)
+            let removed = activeFDs.remove(clientFD) != nil
+            if removed {
+                activeClientCount = max(0, activeClientCount - 1)
+            }
+            return removed
+        }
+        guard shouldClose else { return }
+        _ = Darwin.shutdown(clientFD, SHUT_RDWR)
+        _ = Darwin.close(clientFD)
+        activeConnectionsGroup.leave()
+    }
+
     private func forwardToUpstream(
         _ request: ParsedClientRequest,
         clientFD: Int32,
         advertisedIP: String
-    ) async {
+    ) {
         var components = URLComponents()
         components.scheme = "http"
         components.percentEncodedHost = engineHost
@@ -384,7 +779,8 @@ public final class AirPlayLANProxy: @unchecked Sendable {
         components.percentEncodedQuery = request.rawQuery
 
         guard let upstreamURL = components.url else {
-            _ = await writeAllAsync(fd: clientFD, data: Self.simpleResponse(status: 400, reason: "Bad Request"))
+            _ = Self.writeAll(fd: clientFD, data: Self.simpleResponse(status: 400, reason: "Bad Request"))
+            finishClient(clientFD: clientFD)
             return
         }
 
@@ -397,149 +793,31 @@ public final class AirPlayLANProxy: @unchecked Sendable {
             upstreamRequest.setValue(rangeHeader, forHTTPHeaderField: "Range")
         }
 
-        do {
-            let (asyncBytes, urlResponse) = try await urlSession.bytes(for: upstreamRequest)
-            guard let httpResponse = urlResponse as? HTTPURLResponse else {
-                asyncBytes.task.cancel()
-                _ = await writeAllAsync(fd: clientFD, data: Self.simpleResponse(status: 502, reason: "Bad Gateway"))
-                return
-            }
+        let handler = ClientUpstreamHandler(
+            proxy: self,
+            request: request,
+            clientFD: clientFD,
+            advertisedIP: advertisedIP,
+            boundPort: boundPort,
+            token: token,
+            engineHost: engineHost,
+            enginePort: enginePort
+        )
 
-            let statusCode = httpResponse.statusCode
-            let reason = HTTPURLResponse.localizedString(forStatusCode: statusCode)
-
-            if Self.redirectStatusCodes.contains(statusCode) {
-                asyncBytes.task.cancel()
-                var headers: [(String, String)] = []
-                if let location = httpResponse.value(forHTTPHeaderField: "Location") {
-                    let rewritten = Self.rewriteURI(
-                        location,
-                        advertisedIP: advertisedIP,
-                        proxyPort: boundPort,
-                        token: token,
-                        engineHost: engineHost,
-                        enginePort: enginePort
-                    )
-                    headers.append(("Location", rewritten))
-                }
-                headers.append(("Content-Length", "0"))
-                headers.append(("Connection", "close"))
-                _ = await writeAllAsync(fd: clientFD, data: Self.buildHeaderBlock(status: statusCode, reason: reason, headers: headers))
-                return
-            }
-
-            let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type") ?? ""
-            let isPlaylist = (200..<300).contains(statusCode)
-                && (request.upstreamPath.lowercased().hasSuffix(".m3u8")
-                    || contentType.lowercased().contains("mpegurl"))
-
-            if isPlaylist {
-                var bodyData = Data()
-                bodyData.reserveCapacity(4096)
-                for try await byte in asyncBytes {
-                    if (bodyData.count & 0xFFF) == 0 && (stopped() || Task.isCancelled) {
-                        asyncBytes.task.cancel()
-                        return
-                    }
-                    bodyData.append(byte)
-                    if bodyData.count > Self.maxPlaylistBytes {
-                        asyncBytes.task.cancel()
-                        _ = await writeAllAsync(fd: clientFD, data: Self.simpleResponse(status: 502, reason: "Bad Gateway"))
-                        return
-                    }
-                }
-
-                let text = String(data: bodyData, encoding: .utf8)
-                    ?? String(data: bodyData, encoding: .isoLatin1)
-                    ?? ""
-                let rewrittenText = Self.rewriteM3U8Playlist(
-                    text,
-                    advertisedIP: advertisedIP,
-                    proxyPort: boundPort,
-                    token: token,
-                    engineHost: engineHost,
-                    enginePort: enginePort
-                )
-                let rewrittenData = Data(rewrittenText.utf8)
-
-                var headers: [(String, String)] = [
-                    ("Content-Type", contentType.isEmpty ? "application/vnd.apple.mpegurl" : contentType),
-                    ("Content-Length", "\(rewrittenData.count)"),
-                    ("Cache-Control", "no-cache"),
-                    ("Connection", "close"),
-                ]
-                if let acceptRanges = httpResponse.value(forHTTPHeaderField: "Accept-Ranges") {
-                    headers.append(("Accept-Ranges", acceptRanges))
-                }
-
-                let headerBlock = Self.buildHeaderBlock(status: statusCode, reason: reason, headers: headers)
-                guard await writeAllAsync(fd: clientFD, data: headerBlock) else {
-                    return
-                }
-                if !request.isHEAD && !rewrittenData.isEmpty {
-                    _ = await writeAllAsync(fd: clientFD, data: rewrittenData)
-                }
-                return
-            }
-
-            // Binary / non-playlist response (e.g. .ts segments, 206 Partial Content, errors).
-            var headers: [(String, String)] = []
-            if !contentType.isEmpty {
-                headers.append(("Content-Type", contentType))
-            }
-            if let contentLength = httpResponse.value(forHTTPHeaderField: "Content-Length") {
-                headers.append(("Content-Length", contentLength))
-            }
-            if let contentRange = httpResponse.value(forHTTPHeaderField: "Content-Range") {
-                headers.append(("Content-Range", contentRange))
-            }
-            if let acceptRanges = httpResponse.value(forHTTPHeaderField: "Accept-Ranges") {
-                headers.append(("Accept-Ranges", acceptRanges))
-            }
-            if let cacheControl = httpResponse.value(forHTTPHeaderField: "Cache-Control") {
-                headers.append(("Cache-Control", cacheControl))
-            }
-            headers.append(("Connection", "close"))
-
-            let headerBlock = Self.buildHeaderBlock(status: statusCode, reason: reason, headers: headers)
-            guard await writeAllAsync(fd: clientFD, data: headerBlock) else {
-                asyncBytes.task.cancel()
-                return
-            }
-
-            if request.isHEAD {
-                asyncBytes.task.cancel()
-                return
-            }
-
-            var chunk = Data()
-            chunk.reserveCapacity(Self.streamChunkSize)
-            for try await byte in asyncBytes {
-                if (chunk.count & 0xFFF) == 0 && (stopped() || Task.isCancelled) {
-                    asyncBytes.task.cancel()
-                    return
-                }
-                chunk.append(byte)
-                if chunk.count >= Self.streamChunkSize {
-                    let toSend = chunk
-                    chunk = Data()
-                    chunk.reserveCapacity(Self.streamChunkSize)
-                    if !(await writeAllAsync(fd: clientFD, data: toSend)) {
-                        asyncBytes.task.cancel()
-                        return
-                    }
-                }
-            }
-            if !chunk.isEmpty {
-                _ = await writeAllAsync(fd: clientFD, data: chunk)
-            }
-        } catch is CancellationError {
-            return
-        } catch {
-            if !stopped() {
-                _ = await writeAllAsync(fd: clientFD, data: Self.simpleResponse(status: 502, reason: "Bad Gateway"))
-            }
+        let task: URLSessionDataTask? = stateLock.withLock {
+            guard !isStopped else { return nil }
+            let created = urlSession.dataTask(with: upstreamRequest)
+            sessionDelegate.register(handler, for: created.taskIdentifier)
+            activeTasks[clientFD] = created
+            return created
         }
+
+        guard let task else {
+            finishClient(clientFD: clientFD)
+            return
+        }
+
+        task.resume()
     }
 
     // MARK: - Request Validation & Path Hardening
@@ -957,60 +1235,40 @@ public final class AirPlayLANProxy: @unchecked Sendable {
 
     // MARK: - Socket I/O Helpers
 
-    private func readRequestHeaders(from fd: Int32) async -> Data? {
-        await withCheckedContinuation { continuation in
-            ioQueue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(returning: nil)
-                    return
+    private func readRequestHeaders(from fd: Int32) -> Data? {
+        Self.setReadTimeout(fd, seconds: Self.headerTimeoutSeconds)
+        var accumulated = Data()
+        accumulated.reserveCapacity(2048)
+
+        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        defer { buf.deallocate() }
+
+        let crlfcrlf = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        let lflf = Data([0x0A, 0x0A])
+
+        while accumulated.count < Self.maxHeaderBytes {
+            if stopped() {
+                return nil
+            }
+            let n = Darwin.read(fd, buf, min(4096, Self.maxHeaderBytes - accumulated.count))
+            if n < 0 {
+                if errno == EINTR {
+                    continue
                 }
-                Self.setReadTimeout(fd, seconds: Self.headerTimeoutSeconds)
-                var accumulated = Data()
-                accumulated.reserveCapacity(2048)
-
-                let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
-                defer { buf.deallocate() }
-
-                let crlfcrlf = Data([0x0D, 0x0A, 0x0D, 0x0A])
-                let lflf = Data([0x0A, 0x0A])
-
-                while accumulated.count < Self.maxHeaderBytes {
-                    if self.stopped() {
-                        continuation.resume(returning: nil)
-                        return
-                    }
-                    let n = Darwin.read(fd, buf, min(4096, Self.maxHeaderBytes - accumulated.count))
-                    if n < 0 {
-                        if errno == EINTR {
-                            continue
-                        }
-                        continuation.resume(returning: nil)
-                        return
-                    }
-                    if n == 0 {
-                        continuation.resume(returning: accumulated.isEmpty ? nil : accumulated)
-                        return
-                    }
-                    accumulated.append(buf, count: n)
-                    if accumulated.range(of: crlfcrlf) != nil || accumulated.range(of: lflf) != nil {
-                        continuation.resume(returning: accumulated)
-                        return
-                    }
-                }
-                continuation.resume(returning: accumulated)
+                return nil
+            }
+            if n == 0 {
+                return accumulated.isEmpty ? nil : accumulated
+            }
+            accumulated.append(buf, count: n)
+            if accumulated.range(of: crlfcrlf) != nil || accumulated.range(of: lflf) != nil {
+                return accumulated
             }
         }
+        return accumulated
     }
 
-    private func writeAllAsync(fd: Int32, data: Data) async -> Bool {
-        await withCheckedContinuation { continuation in
-            ioQueue.async {
-                continuation.resume(returning: Self.writeAll(fd: fd, data: data))
-            }
-        }
-    }
-
-    private static func writeAll(fd: Int32, data: Data) -> Bool {
+    fileprivate static func writeAll(fd: Int32, data: Data) -> Bool {
         data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                 return true
@@ -1033,9 +1291,9 @@ public final class AirPlayLANProxy: @unchecked Sendable {
         }
     }
 
-    private static let redirectStatusCodes: Set<Int> = [301, 302, 303, 307, 308]
+    fileprivate static let redirectStatusCodes: Set<Int> = [301, 302, 303, 307, 308]
 
-    private static func buildHeaderBlock(
+    fileprivate static func buildHeaderBlock(
         status: Int,
         reason: String,
         headers: [(String, String)]
@@ -1048,7 +1306,7 @@ public final class AirPlayLANProxy: @unchecked Sendable {
         return Data(text.utf8)
     }
 
-    private static func simpleResponse(
+    fileprivate static func simpleResponse(
         status: Int,
         reason: String,
         extraHeaders: [(String, String)] = []
@@ -1077,6 +1335,10 @@ public final class AirPlayLANProxy: @unchecked Sendable {
         return diff == 0
     }
 
+    fileprivate var isProxyStopped: Bool {
+        stopped()
+    }
+
     private func stopped() -> Bool {
         stateLock.lock()
         let value = isStopped
@@ -1099,5 +1361,10 @@ public final class AirPlayLANProxy: @unchecked Sendable {
     private static func setReadTimeout(_ fd: Int32, seconds: Int) {
         var tv = timeval(tv_sec: seconds, tv_usec: 0)
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    private static func setWriteTimeout(_ fd: Int32, seconds: Int) {
+        var tv = timeval(tv_sec: seconds, tv_usec: 0)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     }
 }
