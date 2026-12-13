@@ -392,11 +392,14 @@ public final class PlayerCoordinator {
 
     private func recordPlaybackHealthIfEligible(
         isPlaying: Bool,
-        isBuffering: Bool,
-        engineStatsReady: Bool = true
+        isBuffering: Bool
     ) {
-        guard uiMode == .playing, reconnectTask == nil, engineStatsReady else { return }
-        if reconnectBudget.recordPlaybackHealth(isPlaying: isPlaying, isBuffering: isBuffering) {
+        guard uiMode == .playing, reconnectTask == nil else { return }
+        let engineBuffering = currentStats?.status == .buf || currentStats?.status == .prebuf
+        if reconnectBudget.recordPlaybackHealth(
+            isPlaying: isPlaying,
+            isBuffering: isBuffering || engineBuffering
+        ) {
             didAttemptVMRecoveryForCurrentStream = false
         }
     }
@@ -1076,8 +1079,7 @@ public final class PlayerCoordinator {
                     if hasStartedPlayback {
                         recordPlaybackHealthIfEligible(
                             isPlaying: playbackSnapshot.isPlaying,
-                            isBuffering: playbackSnapshot.isBuffering,
-                            engineStatsReady: stats.status == .dl
+                            isBuffering: playbackSnapshot.isBuffering
                         )
                         let cacheSecs = String(format: "%.2f", playbackSnapshot.demuxerCacheDuration)
                         Self.logger.debug(

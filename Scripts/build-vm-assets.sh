@@ -973,11 +973,14 @@ if [ "$CAP" -gt 0 ]; then
     LEAF_FQ="fq_codel"
     if [ "$CAP" -lt 32 ]; then LEAF_FQ="fq_codel target 100ms"; fi
     CTRL_RATE=4
-    if [ "$CAP" -lt "$CTRL_RATE" ]; then CTRL_RATE=$CAP; fi
+    if [ "$CAP" -le "$CTRL_RATE" ]; then CTRL_RATE=$((CAP / 2)); fi
+    if [ "$CTRL_RATE" -lt 1 ]; then CTRL_RATE=1; fi
+    BULK_RATE=$((CAP - CTRL_RATE))
+    if [ "$BULK_RATE" -lt 1 ]; then BULK_RATE=1; fi
     if $TC qdisc replace dev eth0 root handle 1: htb default 20 \\
        && $TC class add dev eth0 parent 1: classid 1:1 htb rate ${{CAP}}kbps ceil ${{CAP}}kbps quantum 1514 \\
        && $TC class add dev eth0 parent 1:1 classid 1:10 htb rate ${{CTRL_RATE}}kbps ceil ${{CAP}}kbps quantum 1514 prio 1 \\
-       && $TC class add dev eth0 parent 1:1 classid 1:20 htb rate ${{CAP}}kbps ceil ${{CAP}}kbps quantum 1514 prio 2 \\
+       && $TC class add dev eth0 parent 1:1 classid 1:20 htb rate ${{BULK_RATE}}kbps ceil ${{CAP}}kbps quantum 1514 prio 2 \\
        && $TC qdisc add dev eth0 parent 1:10 fq_codel \\
        && $TC qdisc add dev eth0 parent 1:20 $LEAF_FQ \\
        && $TC filter add dev eth0 parent 1: protocol all prio 1 basic match 'meta(pkt_len lt 320)' flowid 1:10

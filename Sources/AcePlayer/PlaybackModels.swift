@@ -36,7 +36,7 @@ public struct PlaybackSnapshot: Sendable, Equatable {
     public let isPlaying: Bool
     public let isPaused: Bool
     public let isBuffering: Bool
-    public var cacheBufferingPercent: Int?
+    public let cacheBufferingPercent: Int?
     public let demuxerCacheDuration: Double
     public let duration: Double
     public let volume: Double
