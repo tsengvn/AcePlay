@@ -193,14 +193,28 @@ private final class LoopbackHTTPFileServer: @unchecked Sendable {
 // MARK: - Thread-safe Test Collector
 
 private final class SnapshotBox: Sendable {
-    private let lock = OSAllocatedUnfairLock<PlaybackSnapshot>(initialState: PlaybackSnapshot())
+    private struct State {
+        var latest = PlaybackSnapshot()
+        var maxDemuxerCacheDuration: Double = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
 
     func update(_ snapshot: PlaybackSnapshot) {
-        lock.withLock { $0 = snapshot }
+        lock.withLock { state in
+            state.latest = snapshot
+            if snapshot.demuxerCacheDuration > state.maxDemuxerCacheDuration {
+                state.maxDemuxerCacheDuration = snapshot.demuxerCacheDuration
+            }
+        }
     }
 
     var latest: PlaybackSnapshot {
-        lock.withLock { $0 }
+        lock.withLock { $0.latest }
+    }
+
+    var maxDemuxerCacheDuration: Double {
+        lock.withLock { $0.maxDemuxerCacheDuration }
     }
 }
 
@@ -213,6 +227,267 @@ private final class ErrorBox: Sendable {
 
     var errors: [String] {
         lock.withLock { $0 }
+    }
+}
+
+private final class CounterBox: Sendable {
+    private let lock = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+    func increment() {
+        lock.withLock { $0 += 1 }
+    }
+
+    var count: Int {
+        lock.withLock { $0 }
+    }
+}
+
+private final class BufferingHistoryBox: Sendable {
+    private let lock = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+
+    func record(_ isBuffering: Bool) {
+        lock.withLock { history in
+            if history.last != isBuffering {
+                history.append(isBuffering)
+            }
+        }
+    }
+
+    var transitions: [Bool] {
+        lock.withLock { $0 }
+    }
+
+    var sawTrueThenFalse: Bool {
+        lock.withLock { history in
+            guard let firstTrue = history.firstIndex(of: true) else { return false }
+            return history[firstTrue...].contains(false)
+        }
+    }
+}
+
+// MARK: - Stalling HTTP Fixture Server for Buffering, EOF, and Interruptible Shutdown Tests (F15)
+
+private final class StallingHTTPServer: @unchecked Sendable {
+    enum Mode: Sendable {
+        /// Sends HTTP headers + initial fraction of TS bytes, stalls for `stallSeconds`, then sends the rest and closes.
+        case stallMidStream(initialFraction: Double, stallSeconds: Double)
+        /// Sends HTTP headers + partial TS bytes, optionally pauses briefly, then closes the socket cleanly (mid-stream EOF).
+        case partialEOF(fraction: Double, closeDelaySeconds: Double)
+        /// Sends HTTP headers only and holds the socket open until `stop()` is called.
+        case stallIndefinitelyAfterHeaders
+    }
+
+    private struct State {
+        var stopped: Bool = false
+        var activeClientFDs: Set<Int32> = []
+        var headersSentCount: Int = 0
+    }
+
+    private let listenFD: Int32
+    let port: UInt16
+    private let fileData: Data
+    private let mode: Mode
+    private let stateLock = OSAllocatedUnfairLock<State>(initialState: State())
+    private let stopSignal = DispatchSemaphore(value: 0)
+    private let acceptQueue = DispatchQueue(label: "com.aceplay.tests.stalling.accept")
+
+    init(fileURL: URL, mode: Mode) throws {
+        signal(SIGPIPE, SIG_IGN)
+        self.fileData = try Data(contentsOf: fileURL)
+        self.mode = mode
+
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        guard Darwin.listen(fd, 16) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                getsockname(fd, sockPtr, &addrLen)
+            }
+        }
+        guard nameResult == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: boundAddr.sin_port)
+        startAcceptLoop()
+    }
+
+    var streamURL: URL {
+        URL(string: "http://127.0.0.1:\(port)/live.ts")!
+    }
+
+    var headersSentCount: Int {
+        stateLock.withLock { $0.headersSentCount }
+    }
+
+    func stop() {
+        let clientFDs = stateLock.withLock { state -> [Int32]? in
+            if state.stopped { return nil }
+            state.stopped = true
+            let fds = Array(state.activeClientFDs)
+            return fds
+        }
+        guard let clientFDs else { return }
+        // Wake any stalled handler threads.
+        for _ in 0..<(clientFDs.count + 4) {
+            stopSignal.signal()
+        }
+        for clientFD in clientFDs {
+            Darwin.shutdown(clientFD, SHUT_RDWR)
+        }
+        Darwin.shutdown(listenFD, SHUT_RDWR)
+        Darwin.close(listenFD)
+    }
+
+    deinit {
+        stop()
+    }
+
+    private func startAcceptLoop() {
+        acceptQueue.async { [weak self] in
+            while let self, !self.stateLock.withLock({ $0.stopped }) {
+                var clientAddr = sockaddr_in()
+                var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                        Darwin.accept(self.listenFD, sockPtr, &clientLen)
+                    }
+                }
+                if clientFD < 0 {
+                    if self.stateLock.withLock({ $0.stopped }) { break }
+                    continue
+                }
+                var noSigPipe: Int32 = 1
+                setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+                let inserted = self.stateLock.withLock { state -> Bool in
+                    if state.stopped { return false }
+                    state.activeClientFDs.insert(clientFD)
+                    return true
+                }
+                guard inserted else {
+                    Darwin.close(clientFD)
+                    break
+                }
+
+                DispatchQueue.global(qos: .userInitiated).async {
+                    self.handleClient(fd: clientFD)
+                }
+            }
+        }
+    }
+
+    private func handleClient(fd: Int32) {
+        defer {
+            _ = stateLock.withLock { $0.activeClientFDs.remove(fd) }
+            Darwin.close(fd)
+        }
+
+        var requestBuffer = [UInt8](repeating: 0, count: 4096)
+        let bytesRead = Darwin.read(fd, &requestBuffer, requestBuffer.count)
+        guard bytesRead > 0 else { return }
+
+        // Live-style streaming response without Content-Length or Accept-Ranges.
+        let headers =
+            "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: video/mp2t\r\n" +
+            "Connection: close\r\n\r\n"
+        guard Self.writeAll(fd: fd, data: Data(headers.utf8)) else { return }
+        stateLock.withLock { $0.headersSentCount += 1 }
+
+        switch mode {
+        case .stallMidStream(let initialFraction, let stallSeconds):
+            let splitOffset = Self.tsAlignedOffset(totalBytes: fileData.count, fraction: initialFraction)
+            let firstChunk = fileData.subdata(in: 0..<splitOffset)
+            guard Self.writeAll(fd: fd, data: firstChunk) else { return }
+
+            if waitInterruptible(seconds: stallSeconds) {
+                return
+            }
+
+            let remainder = fileData.subdata(in: splitOffset..<fileData.count)
+            _ = Self.writeAll(fd: fd, data: remainder)
+
+        case .partialEOF(let fraction, let closeDelaySeconds):
+            let partialLength = Self.tsAlignedOffset(totalBytes: fileData.count, fraction: fraction)
+            let chunk = fileData.subdata(in: 0..<partialLength)
+            guard Self.writeAll(fd: fd, data: chunk) else { return }
+            if closeDelaySeconds > 0 {
+                _ = waitInterruptible(seconds: closeDelaySeconds)
+            }
+
+        case .stallIndefinitelyAfterHeaders:
+            while !stateLock.withLock({ $0.stopped }) {
+                if waitInterruptible(seconds: 1.0) {
+                    break
+                }
+            }
+        }
+    }
+
+    /// Waits up to `seconds`, returning `true` early if the server has been stopped.
+    private func waitInterruptible(seconds: Double) -> Bool {
+        let deadline = DispatchTime.now() + seconds
+        _ = stopSignal.wait(timeout: deadline)
+        return stateLock.withLock { $0.stopped }
+    }
+
+    private static func tsAlignedOffset(totalBytes: Int, fraction: Double) -> Int {
+        let clamped = max(0.05, min(0.95, fraction))
+        let raw = Int(Double(totalBytes) * clamped)
+        let packetSize = 188
+        let aligned = (raw / packetSize) * packetSize
+        return max(packetSize, min(totalBytes - packetSize, aligned))
+    }
+
+    private static func writeAll(fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return true }
+            var totalWritten = 0
+            while totalWritten < rawBuffer.count {
+                let written = Darwin.write(fd, base.advanced(by: totalWritten), rawBuffer.count - totalWritten)
+                if written <= 0 {
+                    return false
+                }
+                totalWritten += written
+            }
+            return true
+        }
     }
 }
 
@@ -535,5 +810,164 @@ struct AcePlayerTests {
 
             #expect(errorBox.errors.isEmpty, "Unexpected errors during rapid lifecycle stress: \(errorBox.errors)")
         }
+    }
+
+    // MARK: - Live Buffering, EOF, and Interruptible Shutdown Tests (F1, F3, F15, F16)
+
+    @Test("Mid-stream stall triggers isBuffering true then recovers to false with zero onError (F15)")
+    func midStreamStallRecoversWithoutError() async throws {
+        let server = try StallingHTTPServer(
+            fileURL: try sampleFixtureURL(),
+            mode: .stallMidStream(initialFraction: 0.65, stallSeconds: 5.5)
+        )
+        defer { server.stop() }
+
+        let controller = await makeTestController()
+        defer { controller.shutdownSync(timeoutSeconds: 3.0) }
+
+        let snapshotBox = SnapshotBox()
+        let bufferingHistory = BufferingHistoryBox()
+        let errorBox = ErrorBox()
+
+        controller.onSnapshot = { snapshot in
+            snapshotBox.update(snapshot)
+            bufferingHistory.record(snapshot.isBuffering)
+        }
+        controller.onError = { errorBox.append($0) }
+
+        controller.load(url: server.streamURL)
+
+        let enteredBuffering = await waitUntil(timeoutSeconds: 6.0) {
+            bufferingHistory.transitions.contains(true)
+        }
+        #expect(enteredBuffering, "Expected isBuffering to enter true during mid-stream stall; transitions=\(bufferingHistory.transitions), latest=\(snapshotBox.latest), errors=\(errorBox.errors)")
+
+        let recoveredFromBuffering = await waitUntil(timeoutSeconds: 10.0) {
+            bufferingHistory.sawTrueThenFalse
+        }
+        #expect(recoveredFromBuffering, "Expected isBuffering to transition true -> false after stall ends; transitions=\(bufferingHistory.transitions), latest=\(snapshotBox.latest), errors=\(errorBox.errors)")
+        #expect(snapshotBox.maxDemuxerCacheDuration > 0, "Expected demuxer-cache-duration property to report > 0s during stream playback")
+        #expect(errorBox.errors.isEmpty, "Expected zero onError callbacks during mid-stream stall recovery, got: \(errorBox.errors)")
+    }
+
+    @Test("Mid-stream clean socket close fires onEndOfFile once and not onError (F1, F15)")
+    func midStreamEOFFiresOnEndOfFileOnce() async throws {
+        let server = try StallingHTTPServer(
+            fileURL: try sampleFixtureURL(),
+            mode: .partialEOF(fraction: 0.45, closeDelaySeconds: 0.2)
+        )
+        defer { server.stop() }
+
+        let controller = await makeTestController()
+        defer { controller.shutdownSync(timeoutSeconds: 3.0) }
+
+        let snapshotBox = SnapshotBox()
+        let errorBox = ErrorBox()
+        let eofBox = CounterBox()
+
+        controller.onSnapshot = { snapshotBox.update($0) }
+        controller.onError = { errorBox.append($0) }
+        controller.onEndOfFile = { eofBox.increment() }
+
+        controller.load(url: server.streamURL)
+
+        let gotEOF = await waitUntil(timeoutSeconds: 6.0) {
+            eofBox.count >= 1
+        }
+        // Wait briefly to confirm EOF does not double-fire or emit an error.
+        try? await Task.sleep(nanoseconds: 250_000_000)
+
+        #expect(gotEOF, "Expected onEndOfFile to fire after partial stream close; latest=\(snapshotBox.latest), errors=\(errorBox.errors)")
+        #expect(eofBox.count == 1, "Expected onEndOfFile to fire exactly once, got \(eofBox.count)")
+        #expect(errorBox.errors.isEmpty, "Expected no onError on mid-stream EOF, got: \(errorBox.errors)")
+    }
+
+    @Test("Explicit stop() emits STOP rather than EOF so VM restarts never trigger EOF reconnects (F1, F3)")
+    func explicitStopDoesNotTriggerOnEndOfFile() async throws {
+        let server = try StallingHTTPServer(
+            fileURL: try sampleFixtureURL(),
+            mode: .stallIndefinitelyAfterHeaders
+        )
+        defer { server.stop() }
+
+        let controller = await makeTestController()
+        defer { controller.shutdownSync(timeoutSeconds: 3.0) }
+
+        let eofBox = CounterBox()
+        let errorBox = ErrorBox()
+        controller.onEndOfFile = { eofBox.increment() }
+        controller.onError = { errorBox.append($0) }
+
+        controller.load(url: server.streamURL)
+        let connected = await waitUntil(timeoutSeconds: 3.0) {
+            server.headersSentCount >= 1
+        }
+        #expect(connected)
+
+        controller.stop()
+        try? await Task.sleep(nanoseconds: 300_000_000)
+
+        #expect(eofBox.count == 0, "Explicit stop() must never fire onEndOfFile")
+        #expect(errorBox.errors.isEmpty, "Explicit stop() must not emit errors, got: \(errorBox.errors)")
+    }
+
+    @Test("shutdownSync(timeoutSeconds: 2.0) interrupts stalled HTTP stream well under 2s despite network-timeout=30 (F15)")
+    func shutdownSyncInterruptsStalledStreamUnderNetworkTimeout30() async throws {
+        let server = try StallingHTTPServer(
+            fileURL: try sampleFixtureURL(),
+            mode: .stallIndefinitelyAfterHeaders
+        )
+        defer { server.stop() }
+
+        let controller = await makeTestController()
+        controller.load(url: server.streamURL)
+
+        let headersSent = await waitUntil(timeoutSeconds: 3.0) {
+            server.headersSentCount >= 1
+        }
+        #expect(headersSent, "Expected mpv to connect and receive HTTP headers before shutdownSync")
+
+        let start = ContinuousClock.now
+        controller.shutdownSync(timeoutSeconds: 2.0)
+        let elapsed = ContinuousClock.now - start
+
+        #expect(elapsed < .seconds(2), "Expected shutdownSync to interrupt blocked network read in < 2.0s, took \(elapsed)")
+    }
+
+    @Test("ReconnectBudget enforces 1s/2s/4s backoff, 3-per-60s rolling window, and 30s healthy reset (F3)")
+    func reconnectBudgetBackoffWindowAndHealthyReset() {
+        var budget = ReconnectBudget()
+
+        // Attempts 1, 2, 3 follow 1s -> 2s -> 4s backoff.
+        #expect(budget.consumeAttempt(now: 100.0) == 1.0)
+        #expect(budget.recentAttemptCount == 1)
+        #expect(budget.consumeAttempt(now: 105.0) == 2.0)
+        #expect(budget.recentAttemptCount == 2)
+        #expect(budget.consumeAttempt(now: 110.0) == 4.0)
+        #expect(budget.recentAttemptCount == 3)
+
+        // 4th attempt within 60s rolling window is rejected.
+        #expect(budget.consumeAttempt(now: 159.0) == nil)
+
+        // After 60s from the first attempt (100.0), that slot expires and a new attempt is allowed.
+        #expect(budget.consumeAttempt(now: 161.0) == 4.0)
+        #expect(budget.recentAttemptCount == 3)
+
+        // Interrupted healthy playback (< 30s) must NOT reset the budget.
+        budget.recordPlaybackHealth(isHealthy: true, now: 162.0)
+        budget.recordPlaybackHealth(isHealthy: true, now: 191.0) // 29s < 30s
+        budget.recordPlaybackHealth(isHealthy: false, now: 191.5)
+        #expect(budget.recentAttemptCount == 3)
+
+        // Sustained healthy playback >= 30s resets the budget back to 1s backoff.
+        budget.recordPlaybackHealth(isHealthy: true, now: 200.0)
+        budget.recordPlaybackHealth(isHealthy: true, now: 230.0)
+        #expect(budget.recentAttemptCount == 0)
+        #expect(budget.consumeAttempt(now: 231.0) == 1.0)
+
+        // Explicit reset (channel switch / VM restart) clears history immediately.
+        budget.reset()
+        #expect(budget.recentAttemptCount == 0)
+        #expect(budget.consumeAttempt(now: 232.0) == 1.0)
     }
 }

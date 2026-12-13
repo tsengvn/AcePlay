@@ -581,7 +581,7 @@ public final class BundledVMEngineProvider: AceEngineProvider, Sendable {
     private let guestVsockPort: UInt32
     private let runtime = VMRuntimeActor()
 
-    public init(assetsDirectory: URL, memoryMB: Int = 1024) {
+    public init(assetsDirectory: URL, memoryMB: Int = 1536) {
         self.assetsDirectory = assetsDirectory
         self.memoryMB = memoryMB
         self.extraKernelArgs = nil
@@ -590,7 +590,7 @@ public final class BundledVMEngineProvider: AceEngineProvider, Sendable {
 
     internal init(
         assetsDirectory: URL,
-        memoryMB: Int = 1024,
+        memoryMB: Int = 1536,
         extraKernelArgs: String? = nil,
         guestVsockPort: UInt32 = 6878
     ) {

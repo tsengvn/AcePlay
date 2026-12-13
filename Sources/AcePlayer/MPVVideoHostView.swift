@@ -448,16 +448,12 @@ internal final class MPVOpenGLLayer: CAOpenGLLayer, @unchecked Sendable {
 
 public final class MPVVideoHostView: NSView {
     internal nonisolated let openGLLayer: MPVOpenGLLayer
-    internal nonisolated let initialDisplayFPS: Int
-
-    private let fpsCallbackLock = OSAllocatedUnfairLock<(@Sendable (Int) -> Void)?>(initialState: nil)
 
     public override init(frame frameRect: NSRect) {
         let glLayer = MPVOpenGLLayer()
         let scale = NSScreen.main?.backingScaleFactor ?? 2.0
         glLayer.contentsScale = scale
         self.openGLLayer = glLayer
-        self.initialDisplayFPS = NSScreen.main?.maximumFramesPerSecond ?? 60
         super.init(frame: frameRect)
         self.wantsLayer = true
         self.layerContentsRedrawPolicy = .duringViewResize
@@ -476,13 +472,11 @@ public final class MPVVideoHostView: NSView {
     public override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         openGLLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        notifyDisplayFPSIfAvailable()
     }
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         openGLLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        notifyDisplayFPSIfAvailable()
     }
 
     public override func viewWillStartLiveResize() {
@@ -494,15 +488,5 @@ public final class MPVVideoHostView: NSView {
         super.viewDidEndLiveResize()
         openGLLayer.setLiveResize(false)
         openGLLayer.scheduleRenderUpdate()
-    }
-
-    internal nonisolated func setDisplayFPSHandler(_ handler: (@Sendable (Int) -> Void)?) {
-        fpsCallbackLock.withLock { $0 = handler }
-    }
-
-    private func notifyDisplayFPSIfAvailable() {
-        guard let fps = window?.screen?.maximumFramesPerSecond, fps > 0 else { return }
-        let handler = fpsCallbackLock.withLock { $0 }
-        handler?(fps)
     }
 }

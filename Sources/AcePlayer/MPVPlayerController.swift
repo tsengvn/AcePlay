@@ -36,6 +36,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
         case videoCodec = 9
         case trackList = 10
         case videoAspectOverride = 11
+        case demuxerCacheDuration = 12
 
         var mpvName: String {
             switch self {
@@ -50,6 +51,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             case .videoCodec: return "video-codec"
             case .trackList: return "track-list"
             case .videoAspectOverride: return "video-aspect-override"
+            case .demuxerCacheDuration: return "demuxer-cache-duration"
             }
         }
 
@@ -57,7 +59,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             switch self {
             case .idleActive, .pause, .pausedForCache, .mute:
                 return MPV_FORMAT_FLAG
-            case .volume, .estimatedVFFps:
+            case .volume, .estimatedVFFps, .demuxerCacheDuration:
                 return MPV_FORMAT_DOUBLE
             case .width, .height:
                 return MPV_FORMAT_INT64
@@ -72,6 +74,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
     private struct Callbacks: Sendable {
         var onSnapshot: (@Sendable (PlaybackSnapshot) -> Void)?
         var onError: (@Sendable (String) -> Void)?
+        var onEndOfFile: (@Sendable () -> Void)?
     }
 
     private static let logger = Logger(subsystem: "com.aceplay.player", category: "mpv")
@@ -88,6 +91,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
         var isIdle: Bool = true
         var isPaused: Bool = false
         var isBuffering: Bool = false
+        var demuxerCacheDuration: Double = 0
         var volume: Double = 80
         var isMuted: Bool = false
         var videoWidth: Int = 0
@@ -111,7 +115,8 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
                 videoCodec: videoCodec,
                 audioTracks: audioTracks,
                 subtitleTracks: subtitleTracks,
-                aspectRatio: aspectRatio
+                aspectRatio: aspectRatio,
+                demuxerCacheDuration: demuxerCacheDuration
             )
         }
     }
@@ -124,6 +129,11 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
     public var onError: (@Sendable (String) -> Void)? {
         get { callbacksLock.withLock { $0.onError } }
         set { callbacksLock.withLock { $0.onError = newValue } }
+    }
+
+    public var onEndOfFile: (@Sendable () -> Void)? {
+        get { callbacksLock.withLock { $0.onEndOfFile } }
+        set { callbacksLock.withLock { $0.onEndOfFile = newValue } }
     }
 
     private let hostView: MPVVideoHostView
@@ -155,17 +165,16 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             return
         }
 
-        // Rendering & pacing options (F7)
+        // Rendering & pacing options (F7, F5, F9)
         let renderingOptions: [(String, String)] = [
             ("vo", "libmpv"),
             ("hwdec", "videotoolbox"),
             ("deinterlace", "auto"),
             ("cache", "yes"),
             ("demuxer-max-bytes", "64MiB"),
-            ("demuxer-readahead-secs", "10"),
             ("cache-pause-initial", "no"),
-            ("video-sync", "display-resample"),
-            ("network-timeout", "10"),
+            ("cache-pause-wait", "4"),
+            ("network-timeout", "30"),
             ("volume", "80"),
         ]
 
@@ -214,15 +223,6 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             return
         }
 
-        let displayFPS = hostView.initialDisplayFPS
-        if displayFPS > 0 {
-            let rc = mpv_set_option_string(mpv, "display-fps-override", String(displayFPS))
-            if rc < 0 {
-                let msg = mpv_error_string(rc).map { String(cString: $0) } ?? "error \(rc)"
-                failedOptions.append("display-fps-override=\(displayFPS) (\(msg))")
-            }
-        }
-
         let initStatus = mpv_initialize(mpv)
         guard initStatus >= 0 else {
             let msg = mpv_error_string(initStatus).map { String(cString: $0) } ?? "error \(initStatus)"
@@ -257,21 +257,8 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
 
         mpv_set_wakeup_callback(mpv, mpvWakeupCallback, retainedPtr)
 
-        // Update display-fps-override if host view moves across displays with different refresh rates.
-        hostView.setDisplayFPSHandler { [weak self] fps in
-            self?.updateDisplayFPS(fps)
-        }
-
         // Drain initial observed property events.
         scheduleEventDrain()
-    }
-
-    private func updateDisplayFPS(_ fps: Int) {
-        guard fps > 0 else { return }
-        eventQueue.async { [weak self] in
-            guard let self, let mpv = self.activeMPVHandle() else { return }
-            _ = mpv_set_property_string(mpv, "display-fps-override", String(fps))
-        }
     }
 
     public func load(url: URL) {
@@ -365,8 +352,6 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             return (handle, cb)
         }
 
-        hostView.setDisplayFPSHandler(nil)
-
         let totalBudget = max(0.1, timeoutSeconds)
         let startTime = DispatchTime.now()
 
@@ -453,10 +438,16 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             case MPV_EVENT_END_FILE:
                 if let data = event.data {
                     let endFile = data.assumingMemoryBound(to: mpv_event_end_file.self).pointee
-                    if endFile.reason == MPV_END_FILE_REASON_ERROR {
+                    switch endFile.reason {
+                    case MPV_END_FILE_REASON_ERROR:
                         let msg = mpv_error_string(endFile.error).map { String(cString: $0) }
                             ?? "mpv error \(endFile.error)"
                         emitErrorAsync("Playback error: \(msg)")
+                    case MPV_END_FILE_REASON_EOF:
+                        emitEndOfFileAsync()
+                    default:
+                        // Never emit EOF on STOP, QUIT, or REDIRECT (explicit stop/replace/shutdown).
+                        break
                     }
                 }
                 snapshotChanged = true
@@ -581,6 +572,22 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
                 accumulator.aspectRatio = "auto"
                 return true
             }
+
+        case .demuxerCacheDuration:
+            if propEvent.format == MPV_FORMAT_DOUBLE, let ptr = propEvent.data {
+                let raw = ptr.assumingMemoryBound(to: Double.self).pointee
+                let sanitized = raw.isFinite && raw >= 0 ? raw : 0
+                let changed = abs(accumulator.demuxerCacheDuration - sanitized) >= 0.1
+                    || (sanitized == 0 && accumulator.demuxerCacheDuration != 0)
+                    || (sanitized > 0 && accumulator.demuxerCacheDuration == 0)
+                if changed {
+                    accumulator.demuxerCacheDuration = sanitized
+                    return true
+                }
+            } else if propEvent.format == MPV_FORMAT_NONE, accumulator.demuxerCacheDuration != 0 {
+                accumulator.demuxerCacheDuration = 0
+                return true
+            }
         }
 
         return false
@@ -606,6 +613,14 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
         guard let handler else { return }
         callbackQueue.async {
             handler(message)
+        }
+    }
+
+    private func emitEndOfFileAsync() {
+        let handler = callbacksLock.withLock { $0.onEndOfFile }
+        guard let handler else { return }
+        callbackQueue.async {
+            handler()
         }
     }
 

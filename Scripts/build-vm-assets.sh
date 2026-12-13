@@ -846,7 +846,7 @@ esac
         "--disk-cache-limit 134217728 "
         "--disable-sentry"
     )
-    engine_flags = extra_engine_flags if extra_engine_flags else default_engine_flags
+    engine_flags = f"{default_engine_flags} {extra_engine_flags}".strip()
 
     init_script = f"""#!/bin/sh
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

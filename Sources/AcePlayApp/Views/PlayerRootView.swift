@@ -51,6 +51,14 @@ struct PlayerRootView: View {
                 }
             }
 
+            // Centered buffering overlay outside the auto-hiding HUD (F4, F16)
+            if coordinator.uiMode == .playing && coordinator.playbackSnapshot.isBuffering {
+                bufferingOverlayPill
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                    .zIndex(10)
+            }
+
             // Track popover anchored above bottom-right glass HUD
             if coordinator.uiMode == .playing && coordinator.isTrackPopoverOpen {
                 VStack {
@@ -318,17 +326,6 @@ struct PlayerRootView: View {
 
             // Bottom glass HUD (P2-8: no fake fixed-width progress bars)
             VStack(spacing: 7) {
-                if coordinator.playbackSnapshot.isBuffering {
-                    HStack(spacing: 6) {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text("BUFFERING…")
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.78))
-                        Spacer()
-                    }
-                }
-
                 // Controls row
                 HStack(spacing: 8) {
                     // Left group
@@ -499,6 +496,29 @@ struct PlayerRootView: View {
             .foregroundStyle(.white)
         }
         .buttonStyle(.plain)
+    }
+
+    private var bufferingOverlayPill: some View {
+        let label = coordinator.currentStats?.status == .buf
+            ? "Waiting for peers…"
+            : "Buffering…"
+        return HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+            Text(label)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.white.opacity(0.94))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+        .background(Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.76))
+        .overlay(
+            Capsule()
+                .stroke(Color.white.opacity(0.18), lineWidth: 1)
+        )
+        .clipShape(Capsule())
+        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
     }
 
     private func transientNoticeBanner(_ message: String) -> some View {

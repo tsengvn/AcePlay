@@ -36,6 +36,7 @@ public struct PlaybackSnapshot: Sendable, Equatable {
     public let isPlaying: Bool
     public let isPaused: Bool
     public let isBuffering: Bool
+    public let demuxerCacheDuration: Double
     public let volume: Double
     public let isMuted: Bool
     public let videoWidth: Int
@@ -58,11 +59,13 @@ public struct PlaybackSnapshot: Sendable, Equatable {
         videoCodec: String? = nil,
         audioTracks: [MediaTrack] = [],
         subtitleTracks: [MediaTrack] = [],
-        aspectRatio: String = "auto"
+        aspectRatio: String = "auto",
+        demuxerCacheDuration: Double = 0
     ) {
         self.isPlaying = isPlaying
         self.isPaused = isPaused
         self.isBuffering = isBuffering
+        self.demuxerCacheDuration = demuxerCacheDuration
         self.volume = volume
         self.isMuted = isMuted
         self.videoWidth = videoWidth
@@ -78,6 +81,7 @@ public struct PlaybackSnapshot: Sendable, Equatable {
 public protocol PlaybackBackend: AnyObject {
     var onSnapshot: (@Sendable (PlaybackSnapshot) -> Void)? { get set }
     var onError: (@Sendable (String) -> Void)? { get set }
+    var onEndOfFile: (@Sendable () -> Void)? { get set }
     func load(url: URL)
     func stop()
     func setPaused(_ paused: Bool)
