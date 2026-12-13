@@ -231,7 +231,6 @@ struct AceEngineClientTests {
             progress: 82
         ))
 
-        // 200 OK + "unknown session" -> .staleSession
         let staleClient = AceEngineClient(baseURL: baseURL) { request in
             let json = #"{"response":null,"error":"unknown session"}"#
             return (Data(json.utf8), Self.makeHTTPResponse(url: request.url!))
@@ -240,13 +239,22 @@ struct AceEngineClientTests {
             try await staleClient.fetchStats(statURL: URL(string: "http://127.0.0.1:6878/ace/stat/old")!)
         }
 
-        // 200 OK + "session not found" -> .staleSession
         let notFoundClient = AceEngineClient(baseURL: baseURL) { request in
             let json = #"{"response":null,"error":"Session not found"}"#
             return (Data(json.utf8), Self.makeHTTPResponse(url: request.url!))
         }
         await #expect(throws: AceEngineError.staleSession) {
             try await notFoundClient.fetchStats(statURL: URL(string: "http://127.0.0.1:6878/ace/stat/old2")!)
+        }
+
+        for staleMessage in ["unknown playback session id", "Invalid session"] {
+            let playbackStaleClient = AceEngineClient(baseURL: baseURL) { request in
+                let json = #"{"response":null,"error":"\#(staleMessage)"}"#
+                return (Data(json.utf8), Self.makeHTTPResponse(url: request.url!))
+            }
+            await #expect(throws: AceEngineError.staleSession) {
+                try await playbackStaleClient.fetchStats(statURL: URL(string: "http://127.0.0.1:6878/ace/stat/old3")!)
+            }
         }
 
         // 200 OK + other error -> .engineError
@@ -553,18 +561,28 @@ struct AceEngineClientTests {
         #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("de") == "deu")
         #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("ja") == "jpn")
         #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("EN-US") == "eng")
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("fr_CA") == "fra")
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("zh_CN") == "zho")
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("  es  ") == "spa")
         #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("eng") == "eng")
         #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("ger") == "ger")
         #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("und") == nil)
         #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("UND") == nil)
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("auto") == nil)
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("none") == nil)
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("xx") == nil)
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("123") == nil)
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("e1n") == nil)
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("english") == nil)
         #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("") == nil)
         #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("   ") == nil)
         #expect(AceEngineClient.normalizeAudioLanguageToISO639_2(nil) == nil)
     }
 
-    @Test("startHLSStream builds /ace/manifest.m3u8 queries for infohash and POSTs local .acelive files")
+    @Test("startHLSStream builds /ace/manifest.m3u8 queries across source types, rebases URLs, and handles errors")
     func startHLSStreamBuildsManifestRequests() async throws {
         let captured = LockedBox<[URLRequest]>([])
+        let hash = "0123456789abcdef0123456789abcdef01234567"
         let hlsJSON = #"""
         {
           "response": {
@@ -585,25 +603,23 @@ struct AceEngineClientTests {
             return (Data(hlsJSON.utf8), Self.makeHTTPResponse(url: request.url!))
         }
 
-        // 1. .infohash with 2-letter ISO 639-1 language -> mapped to 3-letter ISO 639-2
-        let hash = "0123456789abcdef0123456789abcdef01234567"
         let infohashSession = try await client.startHLSStream(
             source: .infohash(hash),
             pid: "hls-pid-1",
             preferredAudioLanguage: "en"
         )
         #expect(infohashSession.playbackURL.absoluteString == "http://127.0.0.1:50081/ace/r/\(hash)/3ef2e4f065e9dc31350ea0ebbf4f2f11.m3u8")
+        #expect(infohashSession.statURL.absoluteString == "http://127.0.0.1:50081/ace/stat/\(hash)/3ef2e4f065e9dc31350ea0ebbf4f2f11")
+        #expect(infohashSession.commandURL.absoluteString == "http://127.0.0.1:50081/ace/cmd/\(hash)/3ef2e4f065e9dc31350ea0ebbf4f2f11")
         #expect(infohashSession.infohash == hash)
         #expect(infohashSession.isLive == true)
 
-        // 2. .infohash with "und" omits preferred_audio_language
         _ = try await client.startHLSStream(
             source: .infohash(hash),
             pid: "hls-pid-2",
             preferredAudioLanguage: "und"
         )
 
-        // 3. .localFile (.acelive) POSTs bytes to /ace/manifest.m3u8
         let tempFile = FileManager.default.temporaryDirectory
             .appendingPathComponent("hls-test-\(UUID().uuidString).acelive")
         let payload = Data([0x64, 0x34, 0x3A, 0x69, 0x6E, 0x66, 0x6F, 0x65])
@@ -616,8 +632,26 @@ struct AceEngineClientTests {
             preferredAudioLanguage: "vi"
         )
 
+        _ = try await client.startHLSStream(
+            source: .contentID(hash),
+            pid: "hls+pid"
+        )
+
+        let magnet = "magnet:?xt=urn:btih:\(hash)&dn=A+B#1"
+        _ = try await client.startHLSStream(
+            source: .magnet(magnet),
+            pid: "hls-pid-5",
+            preferredAudioLanguage: "spa"
+        )
+
+        let transportURL = URL(string: "https://streams.example.com/ch.acelive?a=1&b=c+d")!
+        _ = try await client.startHLSStream(
+            source: .transportURL(transportURL),
+            pid: "hls-pid-6"
+        )
+
         let requests = captured.get()
-        #expect(requests.count == 3)
+        #expect(requests.count == 6)
 
         let req1 = requests[0]
         #expect(req1.httpMethod == "GET")
@@ -640,6 +674,115 @@ struct AceEngineClientTests {
         #expect(req3.httpBody == payload)
         let query3 = try #require(URLComponents(url: url3, resolvingAgainstBaseURL: false)?.percentEncodedQuery)
         #expect(query3 == "transcode_audio=1&preferred_audio_language=vie&format=json&pid=hls-pid-3")
+
+        let url4 = try #require(requests[3].url)
+        let query4 = try #require(URLComponents(url: url4, resolvingAgainstBaseURL: false)?.percentEncodedQuery)
+        #expect(query4 == "id=\(hash)&transcode_audio=1&format=json&pid=hls%2Bpid")
+
+        let expectedMagnet = AceLinkParser.percentEncodeQueryValue(magnet)
+        let url5 = try #require(requests[4].url)
+        let query5 = try #require(URLComponents(url: url5, resolvingAgainstBaseURL: false)?.percentEncodedQuery)
+        #expect(query5 == "magnet=\(expectedMagnet)&transcode_audio=1&preferred_audio_language=spa&format=json&pid=hls-pid-5")
+
+        let expectedTransport = AceLinkParser.percentEncodeQueryValue(transportURL.absoluteString)
+        let url6 = try #require(requests[5].url)
+        let query6 = try #require(URLComponents(url: url6, resolvingAgainstBaseURL: false)?.percentEncodedQuery)
+        #expect(query6 == "url=\(expectedTransport)&transcode_audio=1&format=json&pid=hls-pid-6")
+
+        for remoteBase in ["http://192.168.1.40:6878", "http://[2001:db8::1]:6878"] {
+            let remoteClient = AceEngineClient(baseURL: URL(string: remoteBase)!) { request in
+                (Data(hlsJSON.utf8), Self.makeHTTPResponse(url: request.url!))
+            }
+            let rebased = try await remoteClient.startHLSStream(source: .infohash(hash), pid: "remote-hls")
+            #expect(rebased.playbackURL.absoluteString == "\(remoteBase)/ace/r/\(hash)/3ef2e4f065e9dc31350ea0ebbf4f2f11.m3u8")
+            #expect(rebased.statURL.absoluteString == "\(remoteBase)/ace/stat/\(hash)/3ef2e4f065e9dc31350ea0ebbf4f2f11")
+            #expect(rebased.commandURL.absoluteString == "\(remoteBase)/ace/cmd/\(hash)/3ef2e4f065e9dc31350ea0ebbf4f2f11")
+        }
+
+        let missingFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("missing-hls-\(UUID().uuidString).acelive")
+        await #expect(throws: AceEngineError.self) {
+            try await client.startHLSStream(source: .localFile(missingFile), pid: "missing")
+        }
+
+        let failingClient = AceEngineClient(baseURL: baseURL) { request in
+            (Data(#"{"response":null,"error":"unknown playback session id"}"#.utf8), Self.makeHTTPResponse(url: request.url!))
+        }
+        await #expect(throws: AceEngineError.staleSession) {
+            try await failingClient.startHLSStream(source: .infohash(hash), pid: "stale")
+        }
+    }
+
+    @Test("Hot-swarm local -> AirPlay HLS -> local pid handoff transfers playback session without premature method=stop")
+    func hotSwarmPIDHandoffWithoutPrematureStop() async throws {
+        let hash = "0d2ea218fe968212fe36e7d1beda6b9a55dc65c9"
+        let recorded = LockedBox<[String]>([])
+        let baseURL = URL(string: "http://127.0.0.1:50081")!
+
+        let client = AceEngineClient(baseURL: baseURL) { request in
+            let urlStr = request.url?.absoluteString ?? ""
+            recorded.mutate { $0.append(urlStr) }
+            let path = request.url?.path ?? ""
+
+            if path == "/ace/getstream" {
+                let isSecond = urlStr.contains("pid=mpv-2")
+                let sid = isSecond ? "84281c00000000000000000000000000" : "d4b6fd00000000000000000000000000"
+                let json = #"""
+                {
+                  "response": {
+                    "playback_url": "http://127.0.0.1:6878/ace/r/\#(hash)/\#(sid)",
+                    "stat_url": "http://127.0.0.1:6878/ace/stat/\#(hash)/\#(sid)",
+                    "command_url": "http://127.0.0.1:6878/ace/cmd/\#(hash)/\#(sid)",
+                    "infohash": "\#(hash)",
+                    "playback_session_id": "\#(sid)",
+                    "is_live": 1
+                  },
+                  "error": null
+                }
+                """#
+                return (Data(json.utf8), Self.makeHTTPResponse(url: request.url!))
+            }
+
+            if path == "/ace/manifest.m3u8" {
+                let sid = "a31b0c00000000000000000000000000"
+                let json = #"""
+                {
+                  "response": {
+                    "playback_url": "http://127.0.0.1:6878/ace/r/\#(hash)/\#(sid).m3u8",
+                    "stat_url": "http://127.0.0.1:6878/ace/stat/\#(hash)/\#(sid)",
+                    "command_url": "http://127.0.0.1:6878/ace/cmd/\#(hash)/\#(sid)",
+                    "infohash": "\#(hash)",
+                    "playback_session_id": "\#(sid)",
+                    "is_live": 1
+                  },
+                  "error": null
+                }
+                """#
+                return (Data(json.utf8), Self.makeHTTPResponse(url: request.url!))
+            }
+
+            let statJSON = #"{"response":{"status":"dl","peers":12,"speed_down":1800,"speed_up":40,"downloaded":1024,"uploaded":64,"total_progress":100,"is_live":1},"error":null}"#
+            return (Data(statJSON.utf8), Self.makeHTTPResponse(url: request.url!))
+        }
+
+        let mpv1 = try await client.startStream(source: .contentID(hash), pid: "mpv-1")
+        let hls = try await client.startHLSStream(source: .infohash(mpv1.infohash), pid: "hls-1", preferredAudioLanguage: "en")
+        let hlsStats = try await client.fetchStats(statURL: hls.statURL)
+        #expect(hlsStats.status == .dl)
+
+        let mpv2 = try await client.startStream(source: .infohash(hls.infohash), pid: "mpv-2")
+        let mpv2Stats = try await client.fetchStats(statURL: mpv2.statURL)
+        #expect(mpv2Stats.status == .dl)
+
+        let urls = recorded.get()
+        #expect(urls == [
+            "http://127.0.0.1:50081/ace/getstream?id=\(hash)&format=json&pid=mpv-1",
+            "http://127.0.0.1:50081/ace/manifest.m3u8?infohash=\(hash)&transcode_audio=1&preferred_audio_language=eng&format=json&pid=hls-1",
+            "http://127.0.0.1:50081/ace/stat/\(hash)/a31b0c00000000000000000000000000",
+            "http://127.0.0.1:50081/ace/getstream?infohash=\(hash)&format=json&pid=mpv-2",
+            "http://127.0.0.1:50081/ace/stat/\(hash)/84281c00000000000000000000000000",
+        ])
+        #expect(urls.allSatisfy { !$0.contains("method=stop") })
     }
 }
 

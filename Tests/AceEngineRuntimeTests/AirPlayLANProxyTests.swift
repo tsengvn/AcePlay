@@ -246,7 +246,7 @@ private enum RawProxyHTTPClient {
 
 @Suite("AirPlayLANProxy Tests")
 struct AirPlayLANProxyTests {
-    @Test("Rejects wrong tokens (403), path traversal (400), non-whitelisted paths (404), and POST (405) without hitting upstream")
+    @Test("Rejects wrong tokens (403), path traversal (400), non-whitelisted paths (404), and disallowed methods (405) without hitting upstream")
     func rejectsUnauthorizedAndTraversalRequests() throws {
         let upstream = try MockUpstreamHTTPServer { _ in
             MockHTTPResponse(status: 200, reason: "OK", headers: [], body: Data("secret".utf8))
@@ -262,21 +262,32 @@ struct AirPlayLANProxyTests {
         proxy.start()
         defer { proxy.stop() }
 
-        // Wrong token -> 403
-        let wrongToken = try RawProxyHTTPClient.send(
-            port: proxy.port,
-            rawRequest: "GET /deadbeefdeadbeefdeadbeefdeadbeef/ace/r/abc/def.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
-        )
-        #expect(wrongToken.statusCode == 403)
+        for badTokenTarget in [
+            "/deadbeefdeadbeefdeadbeefdeadbeef/ace/r/abc/def.m3u8",
+            "/\(token.dropLast())/ace/r/abc/def.m3u8",
+            "/",
+        ] {
+            let res = try RawProxyHTTPClient.send(
+                port: proxy.port,
+                rawRequest: "GET \(badTokenTarget) HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            )
+            #expect(res.statusCode == 403, "Expected 403 for \(badTokenTarget)")
+        }
 
-        // Path traversal variants -> 400
         let traversalTargets = [
             "/\(token)/ace/m/../../webui/api/service",
             "/\(token)/ace/m/%2e%2e/%2e%2e/webui/api/service",
             "/\(token)/ace/m/%2E%2E/webui/api/service",
             "/\(token)/ace/m/..\\webui/api/service",
+            "/\(token)/ace/m/%5c..%5cwebui/api/service",
+            "/\(token)/ace/m/%5C..%5Cwebui/api/service",
             "/\(token)/ace/m/%2f..%2fwebui/api/service",
             "/\(token)/ace/m/./index.m3u8",
+            "/\(token)//ace/m/index.m3u8",
+            "/\(token)/ace/m//index.m3u8",
+            "/../webui/api/service",
+            "/\(token)/ace/m/index\u{0007}.m3u8",
+            "/\(token)/ace/m/index\u{007f}.m3u8",
         ]
         for target in traversalTargets {
             let res = try RawProxyHTTPClient.send(
@@ -286,30 +297,98 @@ struct AirPlayLANProxyTests {
             #expect(res.statusCode == 400, "Expected 400 for traversal target \(target)")
         }
 
-        // Disallowed admin path with valid token -> 404
-        let adminPath = try RawProxyHTTPClient.send(
-            port: proxy.port,
-            rawRequest: "GET /\(token)/webui/api/service?method=get_version HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
-        )
-        #expect(adminPath.statusCode == 404)
+        let disallowedPaths = [
+            "/\(token)/webui/api/service?method=get_version",
+            "/\(token)/ace/stat/hash1/sid1",
+            "/\(token)/ace/cmd/hash1/sid1?method=stop",
+            "/\(token)/ace/getstream?id=abc",
+            "/\(token)/ace/manifest.m3u8/extra",
+        ]
+        for path in disallowedPaths {
+            let res = try RawProxyHTTPClient.send(
+                port: proxy.port,
+                rawRequest: "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            )
+            #expect(res.statusCode == 404, "Expected 404 for disallowed path \(path)")
+        }
 
-        // Disallowed HTTP method -> 405
-        let postReq = try RawProxyHTTPClient.send(
-            port: proxy.port,
-            rawRequest: "POST /\(token)/ace/manifest.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
-        )
-        #expect(postReq.statusCode == 405)
+        for method in ["POST", "PUT", "DELETE", "OPTIONS"] {
+            let res = try RawProxyHTTPClient.send(
+                port: proxy.port,
+                rawRequest: "\(method) /\(token)/ace/manifest.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            )
+            #expect(res.statusCode == 405, "Expected 405 for method \(method)")
+            #expect(res.headers["allow"] == "GET, HEAD")
+        }
 
-        // Upstream must never have been touched
         #expect(upstream.receivedRequests.isEmpty)
     }
 
-    @Test("Translates HEAD to upstream GET without returning body bytes")
+    @Test("proxyURL builds tokenized LAN URLs for whitelisted paths and rejects disallowed paths or invalid engine URLs")
+    func proxyURLWhitelistAndInitValidation() throws {
+        #expect(throws: AirPlayLANProxyError.invalidEngineURL) {
+            _ = try AirPlayLANProxy(engineBaseURL: URL(string: "file:///tmp")!, lanIPOverride: "192.168.1.50")
+        }
+
+        let token = "fedcba9876543210fedcba9876543210"
+        let proxy = try AirPlayLANProxy(
+            engineBaseURL: URL(string: "http://127.0.0.1:50081")!,
+            token: token,
+            lanIPOverride: "192.168.1.50"
+        )
+        defer { proxy.stop() }
+
+        let allowed: [(String, String)] = [
+            (
+                "http://127.0.0.1:50081/ace/manifest.m3u8?infohash=abc&transcode_audio=1",
+                "http://192.168.1.50:\(proxy.port)/\(token)/ace/manifest.m3u8?infohash=abc&transcode_audio=1"
+            ),
+            (
+                "http://127.0.0.1:50081/ace/r/abc/def.m3u8",
+                "http://192.168.1.50:\(proxy.port)/\(token)/ace/r/abc/def.m3u8"
+            ),
+            (
+                "http://127.0.0.1:50081/ace/m/abc/index.m3u8",
+                "http://192.168.1.50:\(proxy.port)/\(token)/ace/m/abc/index.m3u8"
+            ),
+            (
+                "http://127.0.0.1:50081/ace/c/abc/0.ts",
+                "http://192.168.1.50:\(proxy.port)/\(token)/ace/c/abc/0.ts"
+            ),
+            (
+                "http://127.0.0.1:50081/hls/m/abc/sess/0/index.m3u8",
+                "http://192.168.1.50:\(proxy.port)/\(token)/hls/m/abc/sess/0/index.m3u8"
+            ),
+        ]
+        for (input, expected) in allowed {
+            let built = try #require(proxy.proxyURL(for: URL(string: input)!))
+            #expect(built.absoluteString == expected)
+        }
+
+        for blocked in [
+            "http://127.0.0.1:50081/webui/api/service?method=get_version",
+            "http://127.0.0.1:50081/ace/stat/abc/def",
+            "http://127.0.0.1:50081/ace/cmd/abc/def?method=stop",
+            "http://127.0.0.1:50081/ace/getstream?id=abc",
+        ] {
+            #expect(proxy.proxyURL(for: URL(string: blocked)!) == nil)
+        }
+    }
+
+    @Test("Translates HEAD to upstream GET across playlists, redirects, and binary segments without returning body bytes")
     func translatesHeadToUpstreamGet() throws {
         let binaryPayload = Data(repeating: 0x47, count: 128 * 1024)
         let upstream = try MockUpstreamHTTPServer { req in
             if req.method == "HEAD" {
                 return MockHTTPResponse(status: 501, reason: "Not Implemented", headers: [], body: Data())
+            }
+            if req.target.hasPrefix("/ace/r/") {
+                return MockHTTPResponse(
+                    status: 302,
+                    reason: "Found",
+                    headers: [("Location", "http://127.0.0.1:6878/ace/m/abc/index.m3u8")],
+                    body: Data("Redirecting".utf8)
+                )
             }
             if req.target.hasSuffix(".m3u8") {
                 let m3u8 = "#EXTM3U\n#EXTINF:4.0,\n/ace/c/abc/seg0.ts\n"
@@ -338,7 +417,14 @@ struct AirPlayLANProxyTests {
         proxy.start()
         defer { proxy.stop() }
 
-        // HEAD on playlist -> 200 with rewritten Content-Length and 0 body bytes
+        let headRedirect = try RawProxyHTTPClient.send(
+            port: proxy.port,
+            rawRequest: "HEAD /\(token)/ace/r/abc/sid.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        #expect(headRedirect.statusCode == 302)
+        #expect(headRedirect.body.isEmpty)
+        #expect(headRedirect.headers["location"] == "http://127.0.0.1:\(proxy.port)/\(token)/ace/m/abc/index.m3u8")
+
         let headPlaylist = try RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "HEAD /\(token)/ace/m/abc/index.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
@@ -348,7 +434,6 @@ struct AirPlayLANProxyTests {
         let expectedRewritten = "#EXTM3U\n#EXTINF:4.0,\nhttp://127.0.0.1:\(proxy.port)/\(token)/ace/c/abc/seg0.ts\n"
         #expect(headPlaylist.headers["content-length"] == "\(expectedRewritten.utf8.count)")
 
-        // HEAD on binary .ts -> 200 with Content-Length and 0 body bytes
         let headSegment = try RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "HEAD /\(token)/ace/c/abc/seg0.ts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
@@ -357,26 +442,39 @@ struct AirPlayLANProxyTests {
         #expect(headSegment.body.isEmpty)
         #expect(headSegment.headers["content-length"] == "\(binaryPayload.count)")
 
-        // Verify upstream only saw GET, never HEAD
-        #expect(upstream.receivedRequests.count == 2)
-        #expect(upstream.receivedRequests.allSatisfy { $0.method == "GET" })
+        let requests = upstream.receivedRequests
+        #expect(requests.count == 3)
+        #expect(requests.allSatisfy { $0.method == "GET" })
+        #expect(requests.allSatisfy { $0.headers["host"] == "127.0.0.1:\(upstream.port)" })
+        #expect(requests.allSatisfy { $0.headers["accept-encoding"] == "identity" })
     }
 
-    @Test("Rewrites 302 Location headers and .m3u8 plain and #EXT-X-* URI attributes across local and remote hosts")
+    @Test("Rewrites 301/302/307 Location headers and .m3u8 plain and #EXT-X-* URI attributes across local and remote hosts")
     func rewritesRedirectLocationAndM3U8URIs() throws {
         let upstream = try MockUpstreamHTTPServer { req in
             if req.target == "/ace/r/hash1/sid1.m3u8" {
                 return MockHTTPResponse(
                     status: 302,
                     reason: "Found",
-                    headers: [("Location", "http://127.0.0.1:6878/ace/m/hash1/index.m3u8")],
+                    headers: [("Location", "http://127.0.0.1:6878/ace/m/hash1/index.m3u8?s=1")],
                     body: Data("Redirecting".utf8)
                 )
+            }
+            if req.target == "/ace/r/hash1/rootrel.m3u8" {
+                return MockHTTPResponse(
+                    status: 307,
+                    reason: "Temporary Redirect",
+                    headers: [("Location", "/hls/m/hash1/sess/0/index.m3u8?v=2")],
+                    body: Data()
+                )
+            }
+            if req.target == "/ace/m/hash1/missing.m3u8" {
+                return MockHTTPResponse(status: 404, reason: "Not Found", headers: [], body: Data("missing".utf8))
             }
             let playlist = """
             #EXTM3U
             #EXT-X-VERSION:3
-            #EXT-X-KEY:METHOD=AES-128,URI="http://127.0.0.1:6878/ace/c/hash1/key.bin"
+            #EXT-X-KEY:METHOD=AES-128,URI="http://127.0.0.1:6878/ace/c/hash1/key.bin?k=1"
             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",URI="/hls/m/hash1/audio.m3u8"
             #EXTINF:4.0,
             http://localhost:6878/ace/c/hash1/0.ts
@@ -403,15 +501,27 @@ struct AirPlayLANProxyTests {
         proxy.start()
         defer { proxy.stop() }
 
-        // 1. 302 Location header rewrite without auto-following
         let redirectRes = try RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "GET /\(token)/ace/r/hash1/sid1.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         )
         #expect(redirectRes.statusCode == 302)
-        #expect(redirectRes.headers["location"] == "http://127.0.0.1:\(proxy.port)/\(token)/ace/m/hash1/index.m3u8")
+        #expect(redirectRes.headers["location"] == "http://127.0.0.1:\(proxy.port)/\(token)/ace/m/hash1/index.m3u8?s=1")
 
-        // 2. Playlist rewriting (plain + #EXT-X-KEY + #EXT-X-MEDIA + relative passthrough)
+        let rootRelRedirect = try RawProxyHTTPClient.send(
+            port: proxy.port,
+            rawRequest: "GET /\(token)/ace/r/hash1/rootrel.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        #expect(rootRelRedirect.statusCode == 307)
+        #expect(rootRelRedirect.headers["location"] == "http://127.0.0.1:\(proxy.port)/\(token)/hls/m/hash1/sess/0/index.m3u8?v=2")
+
+        let manifestRes = try RawProxyHTTPClient.send(
+            port: proxy.port,
+            rawRequest: "GET /\(token)/ace/manifest.m3u8?infohash=hash1&transcode_audio=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        #expect(manifestRes.statusCode == 200)
+        #expect(upstream.receivedRequests.last?.target == "/ace/manifest.m3u8?infohash=hash1&transcode_audio=1")
+
         let playlistRes = try RawProxyHTTPClient.send(
             port: proxy.port,
             rawRequest: "GET /\(token)/ace/m/hash1/index.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
@@ -419,18 +529,19 @@ struct AirPlayLANProxyTests {
         #expect(playlistRes.statusCode == 200)
         let bodyText = try #require(String(data: playlistRes.body, encoding: .utf8))
         #expect(playlistRes.headers["content-length"] == "\(playlistRes.body.count)")
-        #expect(bodyText.contains("URI=\"http://127.0.0.1:\(proxy.port)/\(token)/ace/c/hash1/key.bin\""))
+        #expect(bodyText.contains("URI=\"http://127.0.0.1:\(proxy.port)/\(token)/ace/c/hash1/key.bin?k=1\""))
         #expect(bodyText.contains("URI=\"http://127.0.0.1:\(proxy.port)/\(token)/hls/m/hash1/audio.m3u8\""))
         #expect(bodyText.contains("\nhttp://127.0.0.1:\(proxy.port)/\(token)/ace/c/hash1/0.ts\n"))
         #expect(bodyText.contains("\nhttp://127.0.0.1:\(proxy.port)/\(token)/ace/c/hash1/1.ts\n"))
         #expect(bodyText.contains("\nseg2.ts"))
 
-        // 3. Remote engine host rewriting helper check
-        let remotePlaylist = """
-        #EXTM3U
-        #EXT-X-MAP:URI="http://192.168.1.40:6878/hls/c/h/init.mp4"
-        http://192.168.1.40:6878/hls/c/h/0.m4s
-        """
+        let missingRes = try RawProxyHTTPClient.send(
+            port: proxy.port,
+            rawRequest: "GET /\(token)/ace/m/hash1/missing.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        #expect(missingRes.statusCode == 404)
+
+        let remotePlaylist = "#EXTM3U\r\n#EXT-X-MAP:URI=\"http://192.168.1.40:6878/hls/c/h/init.mp4\"\r\nhttp://192.168.1.40:6878/hls/c/h/0.m4s?t=1\r\nhttps://cdn.example.com/ace/c/external.ts\r\nhttp://127.0.0.1:9999/ace/c/wrongport.ts\r\nhttp://192.168.1.40:6878/webui/api/service\r\n"
         let rewrittenRemote = AirPlayLANProxy.rewriteM3U8Playlist(
             remotePlaylist,
             advertisedIP: "192.168.1.99",
@@ -439,8 +550,22 @@ struct AirPlayLANProxyTests {
             engineHost: "192.168.1.40",
             enginePort: 6878
         )
+        #expect(rewrittenRemote.contains("\r\n"))
         #expect(rewrittenRemote.contains("URI=\"http://192.168.1.99:54321/\(token)/hls/c/h/init.mp4\""))
-        #expect(rewrittenRemote.contains("\nhttp://192.168.1.99:54321/\(token)/hls/c/h/0.m4s"))
+        #expect(rewrittenRemote.contains("\r\nhttp://192.168.1.99:54321/\(token)/hls/c/h/0.m4s?t=1\r\n"))
+        #expect(rewrittenRemote.contains("https://cdn.example.com/ace/c/external.ts"))
+        #expect(rewrittenRemote.contains("http://127.0.0.1:9999/ace/c/wrongport.ts"))
+        #expect(rewrittenRemote.contains("http://192.168.1.40:6878/webui/api/service"))
+
+        let rewrittenLocation = AirPlayLANProxy.rewriteURI(
+            "http://192.168.1.40:6878/ace/m/hash/index.m3u8?sid=7",
+            advertisedIP: "192.168.1.99",
+            proxyPort: 54321,
+            token: token,
+            engineHost: "192.168.1.40",
+            enginePort: 6878
+        )
+        #expect(rewrittenLocation == "http://192.168.1.99:54321/\(token)/ace/m/hash/index.m3u8?sid=7")
     }
 
     @Test("Streams multi-chunk binary .ts segments and forwards Range / 206 Partial Content")
@@ -524,13 +649,83 @@ struct AirPlayLANProxyTests {
         // Full-tunnel VPN UDP route on utun3 -> ignores utun3/bridge100/169.254.* and falls back to en5
         #expect(AirPlayLANProxy.selectLANIPv4(udpRouteIP: "100.64.0.10", candidates: candidates) == "192.168.1.77")
 
-        // Only excluded interfaces -> returns nil
         let onlyExcluded = [
             NetworkInterfaceCandidate(name: "lo0", ipv4: "127.0.0.1", flags: loopbackFlags),
             NetworkInterfaceCandidate(name: "bridge100", ipv4: "192.168.64.1", flags: upRunning),
             NetworkInterfaceCandidate(name: "en0", ipv4: "169.254.1.2", flags: upRunning),
-            NetworkInterfaceCandidate(name: "en1", ipv4: "192.168.1.5", flags: UInt32(IFF_UP)), // not IFF_RUNNING
+            NetworkInterfaceCandidate(name: "en0", ipv4: "127.0.0.2", flags: upRunning),
+            NetworkInterfaceCandidate(name: "en0", ipv4: "0.0.0.0", flags: upRunning),
+            NetworkInterfaceCandidate(name: "enX", ipv4: "192.168.1.9", flags: upRunning),
+            NetworkInterfaceCandidate(name: "en", ipv4: "192.168.1.8", flags: upRunning),
+            NetworkInterfaceCandidate(name: "en1", ipv4: "192.168.1.5", flags: UInt32(IFF_UP)),
         ]
         #expect(AirPlayLANProxy.selectLANIPv4(udpRouteIP: "192.168.64.1", candidates: onlyExcluded) == nil)
+
+        let rfc1918Candidates = [
+            NetworkInterfaceCandidate(name: "en0", ipv4: "172.32.0.1", flags: upRunning),
+            NetworkInterfaceCandidate(name: "en1", ipv4: "172.15.0.1", flags: upRunning),
+            NetworkInterfaceCandidate(name: "en10", ipv4: "172.16.4.2", flags: upRunning),
+            NetworkInterfaceCandidate(name: "en2", ipv4: "172.31.8.3", flags: upRunning),
+        ]
+        #expect(AirPlayLANProxy.selectLANIPv4(udpRouteIP: nil, candidates: rfc1918Candidates) == "172.31.8.3")
+    }
+
+    @Test("Caps concurrent clients at 16 with 503, returns 502 on closed upstream, and stops cleanly with idle clients")
+    func enforcesConcurrencyCapAndDeadUpstream502() async throws {
+        let upstream = try MockUpstreamHTTPServer { _ in
+            MockHTTPResponse(status: 200, reason: "OK", headers: [], body: Data("ok".utf8))
+        }
+        let upstreamPort = upstream.port
+        upstream.stop()
+
+        let token = "aaaa1111bbbb2222cccc3333dddd4444"
+        let proxy = try AirPlayLANProxy(
+            engineBaseURL: URL(string: "http://127.0.0.1:\(upstreamPort)")!,
+            token: token,
+            lanIPOverride: "192.168.1.50"
+        )
+        proxy.start()
+        defer { proxy.stop() }
+
+        let badGateway = try RawProxyHTTPClient.send(
+            port: proxy.port,
+            rawRequest: "GET /\(token)/ace/c/hash/seg0.ts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        #expect(badGateway.statusCode == 502)
+
+        var heldFDs: [Int32] = []
+        defer {
+            for fd in heldFDs {
+                _ = Darwin.close(fd)
+            }
+        }
+
+        for _ in 0..<16 {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            #expect(fd >= 0)
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = proxy.port.bigEndian
+            addr.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+            let connected = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            #expect(connected == 0)
+            heldFDs.append(fd)
+        }
+
+        try await Task.sleep(for: .milliseconds(75))
+
+        let overflowRes = try RawProxyHTTPClient.send(
+            port: proxy.port,
+            rawRequest: "GET /\(token)/ace/c/hash/seg0.ts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        #expect(overflowRes.statusCode == 503)
+
+        proxy.stop()
+        proxy.stop()
     }
 }
