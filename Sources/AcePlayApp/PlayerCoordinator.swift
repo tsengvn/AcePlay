@@ -80,6 +80,7 @@ public final class PlayerCoordinator {
     @ObservationIgnored private var engineClient: AceEngineClient?
     @ObservationIgnored private var engineBaseURL: URL?
     @ObservationIgnored private var activeEngineMode: EngineMode?
+    @ObservationIgnored private var activeUploadCap: UploadCapPreset?
     @ObservationIgnored private var activeSession: AceStreamSession?
     @ObservationIgnored private var activeSource: AceStreamSource?
     @ObservationIgnored private var streamGeneration: UInt64 = 0
@@ -97,6 +98,8 @@ public final class PlayerCoordinator {
     public var uiMode: UIMode = .empty
     public var engineState: EngineLifecycleState = .stopped
     public var isEngineDNSDegraded: Bool = false
+    public var isUploadShapingFailed: Bool = false
+    public var pendingUploadCapRestart: Bool = false
     public var isCurrentStreamLive: Bool = true
     public var isRosettaMissing: Bool = false
     public var isInstallingRosetta: Bool = false
@@ -329,6 +332,19 @@ public final class PlayerCoordinator {
         }
     }
 
+    private var activeUploadCapStatusSuffix: String? {
+        guard settings.engineMode == .bundledVM,
+              let cap = activeUploadCap,
+              cap != .unlimited
+        else {
+            return nil
+        }
+        if isUploadShapingFailed {
+            return "Upload cap not applied"
+        }
+        return cap.shortLabel
+    }
+
     public var engineStateLabel: String {
         switch engineState {
         case .stopped:
@@ -341,6 +357,9 @@ public final class PlayerCoordinator {
         case .booting:
             switch settings.engineMode {
             case .bundledVM:
+                if let suffix = activeUploadCapStatusSuffix {
+                    return "Bundled VM · Booting… · \(suffix)"
+                }
                 return "Bundled VM · Booting…"
             case .remote(let host, let port):
                 return "Connecting to \(host):\(port)…"
@@ -350,10 +369,16 @@ public final class PlayerCoordinator {
             let activeText = hasActiveSession ? "\(currentStats?.peers ?? 0) peers" : "0 active"
             switch settings.engineMode {
             case .bundledVM:
+                let base: String
                 if isEngineDNSDegraded {
-                    return "Engine ready · DNS unavailable · \(endpoint)"
+                    base = "Engine ready · DNS unavailable · \(endpoint)"
+                } else {
+                    base = "Bundled Engine Ready · \(endpoint) · \(activeText)"
                 }
-                return "Bundled Engine Ready · \(endpoint) · \(activeText)"
+                if let suffix = activeUploadCapStatusSuffix {
+                    return "\(base) · \(suffix)"
+                }
+                return base
             case .remote:
                 return "Remote Engine Ready · \(endpoint) · \(activeText)"
             }
@@ -375,7 +400,11 @@ public final class PlayerCoordinator {
             case .stopped: stateText = "stopped"
             case .error: stateText = "error"
             }
-            return "\(modeLabel) · \(Self.formatEndpoint(url)) (\(stateText))"
+            let base = "\(modeLabel) · \(Self.formatEndpoint(url)) (\(stateText))"
+            if let suffix = activeUploadCapStatusSuffix {
+                return "\(base) · \(suffix)"
+            }
+            return base
         }
         switch settings.engineMode {
         case .bundledVM:
@@ -854,7 +883,11 @@ public final class PlayerCoordinator {
                 engineState = .stopped
                 engineClient = nil
                 engineBaseURL = nil
+                // Force the next ensureEngineRunning to stop the dead provider before rebooting.
+                activeUploadCap = nil
                 isEngineDNSDegraded = false
+                isUploadShapingFailed = false
+                pendingUploadCapRestart = false
                 showTransientNotice("Engine VM disconnected — rebooting automatically…")
                 retryCurrentStream(resetVMRecovery: false, resetReconnectBudget: false)
                 return
@@ -945,12 +978,13 @@ public final class PlayerCoordinator {
     private func ensureEngineRunning(generation: UInt64?) async throws -> (AceEngineClient, URL) {
         if let existingClient = engineClient,
            let existingURL = engineBaseURL,
-           activeEngineMode == settings.engineMode,
+           activeEngineMode == settings.engineMode && activeUploadCap == settings.uploadCap,
            case .ready = engineState {
             return (existingClient, existingURL)
         }
 
-        if let existingBoot = engineBootTask, activeEngineMode == settings.engineMode {
+        if let existingBoot = engineBootTask,
+           activeEngineMode == settings.engineMode && activeUploadCap == settings.uploadCap {
             let epoch = engineEpoch
             let url = try await existingBoot.value
             guard epoch == engineEpoch else {
@@ -961,19 +995,31 @@ public final class PlayerCoordinator {
             return (client, url)
         }
 
-        // Stop any previous provider if engine mode changed (P1-2: bump engineEpoch)
-        if let oldProvider = engineProvider, activeEngineMode != settings.engineMode {
+        // Stop any previous provider if engine mode or upload cap changed (P1-1, P1-2, P1-4: clear state before await)
+        if let oldProvider = engineProvider,
+           activeEngineMode != settings.engineMode || activeUploadCap != settings.uploadCap {
             engineEpoch &+= 1
+            let stopEpoch = engineEpoch
             engineBootTask?.cancel()
             engineBootTask = nil
-            await oldProvider.stop()
             engineProvider = nil
             engineClient = nil
             engineBaseURL = nil
+            activeEngineMode = nil
+            activeUploadCap = nil
             isEngineDNSDegraded = false
+            isUploadShapingFailed = false
+            pendingUploadCapRestart = false
+            engineState = .booting
+            await oldProvider.stop()
+            try Task.checkCancellation()
+            guard stopEpoch == engineEpoch else {
+                throw CancellationError()
+            }
         }
 
         let mode = settings.engineMode
+        let uploadCap = settings.uploadCap
         if case .bundledVM = mode {
             let rosetta = BundledVMEngineProvider.rosettaStatus()
             if rosetta == .notInstalled {
@@ -987,11 +1033,15 @@ public final class PlayerCoordinator {
             isRosettaMissing = false
         }
 
+        engineEpoch &+= 1
         let epoch = engineEpoch
-        let provider = makeProvider(for: mode)
+        let provider = makeProvider(for: mode, uploadCap: uploadCap)
         engineProvider = provider
         activeEngineMode = mode
+        activeUploadCap = uploadCap
         isEngineDNSDegraded = false
+        isUploadShapingFailed = false
+        pendingUploadCapRestart = false
         engineState = .booting
 
         let bootTask = Task<URL, Error> { @MainActor [weak self] in
@@ -1014,6 +1064,13 @@ public final class PlayerCoordinator {
                     }
                 }
             }
+            if let self, self.engineEpoch == epoch {
+                if let vmProvider = provider as? BundledVMEngineProvider {
+                    self.isUploadShapingFailed = await vmProvider.shapingFailed
+                } else {
+                    self.isUploadShapingFailed = false
+                }
+            }
             return url
         }
 
@@ -1030,6 +1087,9 @@ public final class PlayerCoordinator {
             engineBaseURL = url
             engineClient = client
             engineState = .ready(url)
+            if isUploadShapingFailed {
+                showTransientNotice("Upload cap not applied")
+            }
             if let generation, generation != streamGeneration {
                 throw CancellationError()
             }
@@ -1048,10 +1108,13 @@ public final class PlayerCoordinator {
         }
     }
 
-    private func makeProvider(for mode: EngineMode) -> any AceEngineProvider {
+    private func makeProvider(for mode: EngineMode, uploadCap: UploadCapPreset) -> any AceEngineProvider {
         switch mode {
         case .bundledVM:
-            return BundledVMEngineProvider(assetsDirectory: Self.resolveVMAssetsDirectory())
+            return BundledVMEngineProvider(
+                assetsDirectory: Self.resolveVMAssetsDirectory(),
+                uploadCap: uploadCap
+            )
         case .remote(let host, let port):
             return RemoteEngineProvider(host: host, port: port)
         }
@@ -1117,7 +1180,10 @@ public final class PlayerCoordinator {
         engineClient = nil
         engineBaseURL = nil
         engineProvider = nil
+        activeUploadCap = nil
         isEngineDNSDegraded = false
+        isUploadShapingFailed = false
+        pendingUploadCapRestart = false
         engineState = .booting
 
         showTransientNotice("Restarting Engine…")
@@ -1293,7 +1359,21 @@ public final class PlayerCoordinator {
         )
 
         if modeChanged && restartEngineIfModeChanged {
+            pendingUploadCapRestart = false
             restartEngine(retryStreamAfter: activeSource != nil && uiMode == .playing)
+        } else if case .bundledVM = updated.engineMode, engineProvider != nil {
+            if activeUploadCap != updated.uploadCap {
+                if uiMode != .playing && uiMode != .booting {
+                    pendingUploadCapRestart = false
+                    restartEngine(retryStreamAfter: false)
+                } else {
+                    pendingUploadCapRestart = true
+                }
+            } else {
+                pendingUploadCapRestart = false
+            }
+        } else {
+            pendingUploadCapRestart = false
         }
     }
 
@@ -1363,6 +1443,9 @@ public final class PlayerCoordinator {
 
         activeSession = nil
         hasActiveSession = false
+        activeUploadCap = nil
+        isUploadShapingFailed = false
+        pendingUploadCapRestart = false
 
         // 1. Stop active stream (strict 500 ms budget)
         if let sessionToStop, let clientToStop {

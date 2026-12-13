@@ -5,12 +5,18 @@ import Virtualization
 
 // MARK: - Thread-Safe Serial Log Tail Buffer
 
-private final class SerialLogBuffer: @unchecked Sendable {
+internal enum ShapingStatus: Sendable, Equatable {
+    case ok
+    case fail
+}
+
+internal final class SerialLogBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private let maxBytes: Int
     private var storage = Data()
     private var pendingLine = ""
     private var detectedReadyDNS: String?
+    private var detectedShapingStatus: ShapingStatus?
 
     init(maxBytes: Int = 32 * 1024) {
         self.maxBytes = maxBytes
@@ -45,6 +51,17 @@ private final class SerialLogBuffer: @unchecked Sendable {
         return status
     }
 
+    func shapingStatus() -> ShapingStatus? {
+        lock.lock()
+        let status = detectedShapingStatus
+        lock.unlock()
+        return status
+    }
+
+    func shapingFailed() -> Bool {
+        shapingStatus() == .fail
+    }
+
     func tail(maxLines: Int = 40) -> String {
         lock.lock()
         let snapshot = storage
@@ -60,6 +77,14 @@ private final class SerialLogBuffer: @unchecked Sendable {
         if let range = line.range(of: "READY dns=") {
             let value = String(line[range.upperBound...]).split(separator: " ").first.map(String.init) ?? "unknown"
             detectedReadyDNS = value
+        }
+        if line.hasPrefix("SHAPING ") {
+            let token = line.dropFirst("SHAPING ".count).split(separator: " ").first
+            if token == "ok" {
+                detectedShapingStatus = .ok
+            } else if token == "fail" {
+                detectedShapingStatus = .fail
+            }
         }
     }
 }
@@ -157,6 +182,10 @@ private actor VMRuntimeActor {
 
     var activePort: UInt16? {
         state.bridge?.localPort
+    }
+
+    var shapingFailed: Bool {
+        state.serialLog?.shapingFailed() ?? false
     }
 
     func serialTail(maxLines: Int = 60) -> String {
@@ -581,10 +610,15 @@ public final class BundledVMEngineProvider: AceEngineProvider, Sendable {
     private let guestVsockPort: UInt32
     private let runtime = VMRuntimeActor()
 
-    public init(assetsDirectory: URL, memoryMB: Int = 1536) {
+    public static func kernelArgs(for uploadCap: UploadCapPreset) -> String? {
+        guard let cap = uploadCap.capKBps else { return nil }
+        return "aceplay.upload_cap_kbps=\(cap)"
+    }
+
+    public init(assetsDirectory: URL, memoryMB: Int = 1536, uploadCap: UploadCapPreset = .unlimited) {
         self.assetsDirectory = assetsDirectory
         self.memoryMB = memoryMB
-        self.extraKernelArgs = nil
+        self.extraKernelArgs = Self.kernelArgs(for: uploadCap)
         self.guestVsockPort = 6878
     }
 
@@ -620,6 +654,12 @@ public final class BundledVMEngineProvider: AceEngineProvider, Sendable {
     public var activePort: UInt16? {
         get async {
             await runtime.activePort
+        }
+    }
+
+    public var shapingFailed: Bool {
+        get async {
+            await runtime.shapingFailed
         }
     }
 

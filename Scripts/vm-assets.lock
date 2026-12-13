@@ -50,6 +50,41 @@
         "version": "6.6_p20261114-r0",
         "filename": "ncurses-libs-6.6_p20261114-r0.apk",
         "sha256": "c4d9813838ec23ca6569a4ad214f68e33ab7d7516ceab4b394373880e4ddd038"
+      },
+      "iproute2-tc": {
+        "version": "7.3.0-r0",
+        "filename": "iproute2-tc-7.3.0-r0.apk",
+        "sha256": "a2df5995a81ecbe36cc60ae8833f1a92b04b5c4715ad7d05dfa34821836b5020"
+      },
+      "libcap2": {
+        "version": "2.78-r1",
+        "filename": "libcap2-2.78-r1.apk",
+        "sha256": "341fad50d0bf53b22e178590bf56b8c71f5c3500f90968351b34fb6a8a10a0d4"
+      },
+      "libelf": {
+        "version": "0.195-r0",
+        "filename": "libelf-0.195-r0.apk",
+        "sha256": "f779928a2af51c4d93d3a0c549b55d1119a198836b6ea0cd385afc08e6471c6b"
+      },
+      "zlib": {
+        "version": "1.4-r0",
+        "filename": "zlib-1.4-r0.apk",
+        "sha256": "dd5fd78f4a41e92bb11a06c8895dd1f751ed77b12b17a8e9df4a7920520f8bb0"
+      },
+      "zstd-libs": {
+        "version": "1.6.0-r1",
+        "filename": "zstd-libs-1.6.0-r1.apk",
+        "sha256": "550368c84713ae0b199e2acdeb2151310b97688f2c8cc89f71ffa8870dc03d30"
+      },
+      "libmnl": {
+        "version": "1.0.5-r2",
+        "filename": "libmnl-1.0.5-r2.apk",
+        "sha256": "9b43d814e521455d7cf2d63a3109013c590402439b39494fbeeb03d0211f3cfd"
+      },
+      "libxtables": {
+        "version": "1.8.13-r0",
+        "filename": "libxtables-1.8.13-r0.apk",
+        "sha256": "a5f06a675070f91ae667e3943e0268c83deae617704425bf1466267d775190e8"
       }
     }
   },
