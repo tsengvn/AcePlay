@@ -719,4 +719,208 @@ struct PersistenceTests {
         #expect(legacyRecord.title == "Legacy Channel")
         #expect(legacyRecord.hasCustomTitle == false)
     }
+
+    @Test("ChannelStore delete(id:) with unknown UUID is a no-op and leaves records and disk JSON intact")
+    func channelStoreDeleteUnknownIDIsNoOp() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("delete-unknown.json")
+
+        let store = ChannelStore(fileURL: fileURL)
+        try await store.delete(id: UUID())
+        #expect(await store.allChannels().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        let favHex = String(format: "%040x", 1)
+        let recHex = String(format: "%040x", 2)
+        try await store.recordPlay(title: "Fav One", source: .contentID(favHex), rawInput: favHex)
+        let fav = try #require(await store.allChannels().first)
+        try await store.toggleFavorite(id: fav.id)
+        try await store.recordPlay(title: "Recent One", source: .contentID(recHex), rawInput: recHex)
+
+        let beforeRecords = await store.allChannels()
+        let beforeData = try Data(contentsOf: fileURL)
+
+        try await store.delete(id: UUID())
+
+        #expect(await store.allChannels() == beforeRecords)
+        #expect(try Data(contentsOf: fileURL) == beforeData)
+
+        let reloaded = ChannelStore(fileURL: fileURL)
+        #expect(await reloaded.allChannels() == beforeRecords)
+    }
+
+    @Test("Deleting last recent empties recents, preserves favorites across reload, and resets custom title on replay")
+    func channelStoreDeleteLastRecentAndReplayResetsCustomTitle() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("delete-last-recent.json")
+
+        let store = ChannelStore(fileURL: fileURL)
+        let favSource = AceStreamSource.contentID(String(format: "%040x", 10))
+        let recSource = AceStreamSource.contentID(String(format: "%040x", 20))
+
+        try await store.recordPlay(title: "Fav Stream", source: favSource, rawInput: "fav-raw")
+        let favRecord = try #require(await store.allChannels().first)
+        try await store.rename(id: favRecord.id, title: "Pinned Sports")
+        try await store.toggleFavorite(id: favRecord.id)
+
+        try await store.recordPlay(title: "Stream 00000014…", source: recSource, rawInput: "rec-raw")
+        let recRecord = try #require(await store.recents().first)
+        try await store.rename(id: recRecord.id, title: "Custom Match Title")
+        #expect(await store.recents().first?.hasCustomTitle == true)
+
+        try await store.delete(id: recRecord.id)
+
+        #expect(await store.recents().isEmpty)
+        let remainingFavs = await store.favorites()
+        #expect(remainingFavs.count == 1)
+        #expect(remainingFavs[0].id == favRecord.id)
+        #expect(remainingFavs[0].title == "Pinned Sports")
+
+        let reloaded = ChannelStore(fileURL: fileURL)
+        #expect(await reloaded.recents().isEmpty)
+        #expect(await reloaded.favorites().count == 1)
+        #expect(await reloaded.favorites().first?.id == favRecord.id)
+        #expect(await reloaded.favorites().first?.title == "Pinned Sports")
+
+        try await reloaded.recordPlay(title: "Stream 00000014…", source: recSource, rawInput: "rec-raw", isCustomTitle: false)
+        let replayed = try #require(await reloaded.recents().first)
+        #expect(replayed.id != recRecord.id)
+        #expect(replayed.hasCustomTitle == false)
+        #expect(replayed.title == "Stream 00000014…")
+    }
+
+    @Test("ChannelStore clearRecents removes only non-favorites, preserves favorite order and titles, and is safe when empty or favorites-only")
+    func channelStoreClearRecentsPreservesFavoritesAndNoOpsSafely() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("clear-recents.json")
+
+        let store = ChannelStore(fileURL: fileURL)
+        try await store.clearRecents()
+        #expect(await store.allChannels().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        for idx in 1...3 {
+            let favHex = String(format: "a%039x", idx)
+            try await store.recordPlay(title: "FavRaw \(idx)", source: .contentID(favHex), rawInput: favHex)
+            let createdFav = try #require(await store.allChannels().first)
+            try await store.rename(id: createdFav.id, title: "Custom Fav \(idx)")
+            try await store.toggleFavorite(id: createdFav.id)
+
+            let recHex = String(format: "b%039x", idx)
+            try await store.recordPlay(title: "Recent \(idx)", source: .contentID(recHex), rawInput: recHex)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        let expectedFavorites = await store.favorites()
+        #expect(expectedFavorites.count == 3)
+        #expect(await store.recents().count == 3)
+
+        try await store.clearRecents()
+
+        #expect(await store.recents().isEmpty)
+        let inMemoryFavorites = await store.favorites()
+        #expect(inMemoryFavorites.map(\.id) == expectedFavorites.map(\.id))
+        #expect(inMemoryFavorites.map(\.title) == expectedFavorites.map(\.title))
+        #expect(inMemoryFavorites.allSatisfy { $0.hasCustomTitle })
+
+        let reloaded = ChannelStore(fileURL: fileURL)
+        #expect(await reloaded.recents().isEmpty)
+        let reloadedFavorites = await reloaded.favorites()
+        #expect(reloadedFavorites.map(\.id) == expectedFavorites.map(\.id))
+        #expect(reloadedFavorites.map(\.title) == expectedFavorites.map(\.title))
+        #expect(reloadedFavorites.allSatisfy { $0.hasCustomTitle })
+
+        let favoritesOnlyDiskData = try Data(contentsOf: fileURL)
+        try await reloaded.clearRecents()
+        #expect(try Data(contentsOf: fileURL) == favoritesOnlyDiskData)
+
+        let reloadedAgain = ChannelStore(fileURL: fileURL)
+        #expect(await reloadedAgain.recents().isEmpty)
+        #expect(await reloadedAgain.favorites().map(\.id) == expectedFavorites.map(\.id))
+        #expect(await reloadedAgain.favorites().map(\.title) == expectedFavorites.map(\.title))
+    }
+
+    @Test("ChannelStore handles concurrent delete and clearRecents alongside recordPlay and toggleFavorite matching disk reload")
+    func channelStoreConcurrentDeleteAndClearRecentsMatchesDiskReload() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("concurrent-delete-clear.json")
+
+        let store = ChannelStore(fileURL: fileURL)
+        var seededIDs: [UUID] = []
+        for idx in 1...10 {
+            let hex = String(format: "c%039x", idx)
+            try await store.recordPlay(title: "Seed \(idx)", source: .contentID(hex), rawInput: hex)
+            if let created = await store.allChannels().first {
+                seededIDs.append(created.id)
+                if idx <= 3 {
+                    try await store.toggleFavorite(id: created.id)
+                }
+            }
+        }
+
+        let targetIDs = seededIDs
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for idx in 1...16 {
+                group.addTask {
+                    let hex = String(format: "d%039x", idx)
+                    try await store.recordPlay(
+                        title: "Concurrent \(idx)",
+                        source: .contentID(hex),
+                        rawInput: "acestream://\(hex)"
+                    )
+                }
+            }
+
+            for id in targetIDs.dropFirst(3) {
+                group.addTask {
+                    try await store.delete(id: id)
+                }
+            }
+
+            for _ in 0..<3 {
+                group.addTask {
+                    try await store.delete(id: UUID())
+                }
+                group.addTask {
+                    try await store.clearRecents()
+                }
+            }
+
+            for idx in 0..<3 {
+                let id = targetIDs[idx]
+                group.addTask {
+                    try await store.toggleFavorite(id: id)
+                }
+                group.addTask {
+                    try await store.toggleFavorite(id: id)
+                }
+            }
+
+            try await group.waitForAll()
+        }
+
+        let inMemoryAll = await store.allChannels()
+        let reloaded = ChannelStore(fileURL: fileURL)
+        let reloadedAll = await reloaded.allChannels()
+
+        #expect(reloadedAll.count == inMemoryAll.count)
+        #expect(Set(reloadedAll.map(\.id)) == Set(inMemoryAll.map(\.id)))
+
+        let inMemoryByID = Dictionary(uniqueKeysWithValues: inMemoryAll.map { ($0.id, $0) })
+        let reloadedByID = Dictionary(uniqueKeysWithValues: reloadedAll.map { ($0.id, $0) })
+        for (id, memRecord) in inMemoryByID {
+            let diskRecord = try #require(reloadedByID[id])
+            #expect(diskRecord.title == memRecord.title)
+            #expect(diskRecord.source == memRecord.source)
+            #expect(diskRecord.rawInput == memRecord.rawInput)
+            #expect(diskRecord.isFavorite == memRecord.isFavorite)
+            #expect(diskRecord.hasCustomTitle == memRecord.hasCustomTitle)
+        }
+        #expect(Set(await reloaded.favorites().map(\.id)) == Set(await store.favorites().map(\.id)))
+        #expect(Set(await reloaded.recents().map(\.id)) == Set(await store.recents().map(\.id)))
+    }
 }

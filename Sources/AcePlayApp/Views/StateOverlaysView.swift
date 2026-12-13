@@ -264,9 +264,14 @@ struct StateOverlaysView: View {
                                         .stroke(Color.white.opacity(0.14), lineWidth: 1)
                                 )
                                 .clipShape(Capsule())
+                                .contentShape(Capsule())
                                 .foregroundStyle(.white.opacity(0.92))
                             }
                             .buttonStyle(.plain)
+                            .contentShape(Capsule())
+                            .channelContextMenu(for: channel, coordinator: coordinator) {
+                                coordinator.deleteChannel(channel: channel)
+                            }
                         }
                     }
                 }

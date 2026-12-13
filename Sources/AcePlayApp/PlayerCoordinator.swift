@@ -97,6 +97,7 @@ public final class PlayerCoordinator {
     @ObservationIgnored private var currentAirPlayHLSURL: URL?
     @ObservationIgnored private var streamGeneration: UInt64 = 0
     @ObservationIgnored private var engineEpoch: UInt64 = 0
+    @ObservationIgnored private var channelMutationGeneration: UInt64 = 0
     @ObservationIgnored private var didAttemptVMRecoveryForCurrentStream: Bool = false
     @ObservationIgnored private var reconnectBudget = ReconnectBudget()
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
@@ -703,27 +704,46 @@ public final class PlayerCoordinator {
 
     // MARK: - Channel Store
 
-    public func refreshChannels() async {
-        async let favs = channelStore.favorites()
-        async let recs = channelStore.recents()
-        self.favorites = await favs
-        self.recents = await recs
+    public func refreshChannels(expectedGeneration: UInt64? = nil) async {
+        let targetGen: UInt64
+        if let expectedGeneration {
+            targetGen = expectedGeneration
+        } else {
+            channelMutationGeneration &+= 1
+            targetGen = channelMutationGeneration
+        }
+        let favs = await channelStore.favorites()
+        let recs = await channelStore.recents()
+        guard targetGen == channelMutationGeneration else { return }
+        self.favorites = favs
+        self.recents = recs
+    }
+
+    private func performChannelMutation(_ mutation: @escaping @Sendable (ChannelStore) async throws -> Void) {
+        channelMutationGeneration &+= 1
+        let gen = channelMutationGeneration
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await mutation(self.channelStore)
+            await self.refreshChannels(expectedGeneration: gen)
+        }
     }
 
     public func toggleFavorite(channel: ChannelRecord) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            try? await self.channelStore.toggleFavorite(id: channel.id)
-            await self.refreshChannels()
-        }
+        let channelID = channel.id
+        performChannelMutation { try await $0.toggleFavorite(id: channelID) }
     }
 
     public func deleteChannel(channel: ChannelRecord) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            try? await self.channelStore.delete(id: channel.id)
-            await self.refreshChannels()
-        }
+        let channelID = channel.id
+        recents.removeAll { $0.id == channelID }
+        favorites.removeAll { $0.id == channelID }
+        performChannelMutation { try await $0.delete(id: channelID) }
+    }
+
+    public func clearRecents() {
+        recents = []
+        performChannelMutation { try await $0.clearRecents() }
     }
 
     public func renameChannel(id: UUID, newTitle: String) {
@@ -737,11 +757,7 @@ public final class PlayerCoordinator {
             activeTitleIsCustom = true
         }
 
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            try? await self.channelStore.rename(id: id, title: trimmed)
-            await self.refreshChannels()
-        }
+        performChannelMutation { try await $0.rename(id: id, title: trimmed) }
     }
 
     public func renameActiveStream(newTitle: String) {
@@ -751,14 +767,12 @@ public final class PlayerCoordinator {
         activeTitleIsCustom = true
         let rawInput = activeSourceString
 
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            try? await self.channelStore.upsertCustomTitle(
+        performChannelMutation {
+            try await $0.upsertCustomTitle(
                 title: trimmed,
                 source: source,
                 rawInput: rawInput
             )
-            await self.refreshChannels()
         }
     }
 
@@ -1155,15 +1169,13 @@ public final class PlayerCoordinator {
 
                             let currentTitle = self.activeChannelTitle
                             let isCustomTitle = self.activeTitleIsCustom
-                            Task { @MainActor [weak self] in
-                                guard let self else { return }
-                                try? await self.channelStore.recordPlay(
+                            performChannelMutation {
+                                try await $0.recordPlay(
                                     title: currentTitle,
                                     source: source,
                                     rawInput: rawInput,
                                     isCustomTitle: isCustomTitle
                                 )
-                                await self.refreshChannels()
                             }
                         } else {
                             let pct = max(0, min(100, stats.progress))

@@ -69,7 +69,7 @@ struct QuickSwitcherView: View {
         .onAppear {
             selectedIndex = 0
             customTitle = ""
-            editingChannelID = nil
+            clearEditingState()
             DispatchQueue.main.async {
                 isInputFocused = true
             }
@@ -85,6 +85,12 @@ struct QuickSwitcherView: View {
                 selectedIndex = 0
             } else if selectedIndex >= newCount {
                 selectedIndex = newCount - 1
+            }
+        }
+        .onChange(of: allFilteredChannels.map(\.id)) { _, newIDs in
+            if let editingID = editingChannelID, !newIDs.contains(editingID) {
+                clearEditingState()
+                restoreInputFocusIfNotEditing()
             }
         }
         .onKeyPress(.upArrow) {
@@ -225,7 +231,22 @@ struct QuickSwitcherView: View {
                 }
 
                 if !filteredRecents.isEmpty {
-                    sectionHeader(coordinator.tr("Recents", "Gần đây"))
+                    sectionHeader(coordinator.tr("Recents", "Gần đây")) {
+                        if trimmedQuery.isEmpty {
+                            Button {
+                                clearAllRecents()
+                            } label: {
+                                Text(coordinator.tr("Clear", "Xoá hết"))
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.5))
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 2)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(coordinator.tr("Clear Recents", "Xoá tất cả gần đây"))
+                        }
+                    }
                     ForEach(filteredRecents) { channel in
                         channelRow(channel)
                     }
@@ -285,13 +306,20 @@ struct QuickSwitcherView: View {
         }
     }
 
-    private func sectionHeader(_ title: String) -> some View {
-        Text(title.uppercased())
-            .font(.system(size: 10, weight: .bold))
-            .tracking(0.6)
-            .foregroundStyle(Color(red: 152 / 255, green: 160 / 255, blue: 179 / 255))
-            .padding(.horizontal, 6)
-            .padding(.top, 4)
+    private func sectionHeader<Trailing: View>(
+        _ title: String,
+        @ViewBuilder trailing: () -> Trailing = { EmptyView() }
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text(title.uppercased())
+                .font(.system(size: 10, weight: .bold))
+                .tracking(0.6)
+                .foregroundStyle(Color(red: 152 / 255, green: 160 / 255, blue: 179 / 255))
+            Spacer()
+            trailing()
+        }
+        .padding(.horizontal, 6)
+        .padding(.top, 4)
     }
 
     private func channelRow(_ channel: ChannelRecord) -> some View {
@@ -333,6 +361,20 @@ struct QuickSwitcherView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+
+                if !channel.isFavorite {
+                    Button {
+                        deleteRecent(channel)
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.white.opacity(0.45))
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(coordinator.tr("Remove from Recents", "Xoá khỏi Gần đây"))
+                }
 
                 Button {
                     editingChannelID = channel.id
@@ -379,6 +421,28 @@ struct QuickSwitcherView: View {
                 )
         )
         .clipShape(RoundedRectangle(cornerRadius: 7))
+        .contentShape(RoundedRectangle(cornerRadius: 7))
+        .channelContextMenu(for: channel, coordinator: coordinator) {
+            deleteRecent(channel)
+        }
+    }
+
+    private func deleteRecent(_ channel: ChannelRecord) {
+        if editingChannelID == channel.id {
+            clearEditingState()
+        }
+        coordinator.deleteChannel(channel: channel)
+        restoreInputFocusIfNotEditing()
+    }
+
+    private func clearAllRecents() {
+        if let editingID = editingChannelID,
+           !coordinator.favorites.contains(where: { $0.id == editingID })
+        {
+            clearEditingState()
+        }
+        coordinator.clearRecents()
+        restoreInputFocusIfNotEditing()
     }
 
     private func handleEscape() {
@@ -391,14 +455,22 @@ struct QuickSwitcherView: View {
 
     private func commitChannelRename(_ channel: ChannelRecord) {
         coordinator.renameChannel(id: channel.id, newTitle: editingTitleDraft)
-        editingChannelID = nil
-        DispatchQueue.main.async {
-            isInputFocused = true
-        }
+        clearEditingState()
+        restoreInputFocusIfNotEditing()
     }
 
     private func cancelChannelRename() {
+        clearEditingState()
+        restoreInputFocusIfNotEditing()
+    }
+
+    private func clearEditingState() {
         editingChannelID = nil
+        editingTitleDraft = ""
+    }
+
+    private func restoreInputFocusIfNotEditing() {
+        guard editingChannelID == nil else { return }
         DispatchQueue.main.async {
             isInputFocused = true
         }

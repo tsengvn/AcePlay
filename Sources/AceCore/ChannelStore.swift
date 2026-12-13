@@ -146,14 +146,22 @@ public actor ChannelStore {
     }
 
     public func delete(id: UUID) async throws {
+        try removeRecords { $0.id == id }
+    }
+
+    public func clearRecents() async throws {
+        try removeRecords { !$0.isFavorite }
+    }
+
+    // MARK: - Private Helpers
+
+    private func removeRecords(where shouldBeRemoved: (ChannelRecord) -> Bool) throws {
         let originalCount = records.count
-        records.removeAll { $0.id == id }
+        records.removeAll(where: shouldBeRemoved)
         if records.count != originalCount {
             try persist()
         }
     }
-
-    // MARK: - Private Helpers
 
     private func pruneNonFavorites() {
         var recentCount = 0

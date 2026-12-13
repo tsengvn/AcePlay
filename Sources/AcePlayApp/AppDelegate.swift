@@ -300,6 +300,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 chItem.representedObject = channel
                 recMenu.addItem(chItem)
             }
+            recMenu.addItem(.separator())
+            let clearItem = NSMenuItem(
+                title: t("Clear Recents", "Xoá tất cả gần đây"),
+                action: #selector(actionClearRecentChannels),
+                keyEquivalent: ""
+            )
+            clearItem.target = self
+            recMenu.addItem(clearItem)
         }
         recItem.submenu = recMenu
         menu.addItem(recItem)
@@ -536,6 +544,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         guard let channel = sender.representedObject as? ChannelRecord else { return }
         showPlayerWindow()
         coordinator?.play(channel: channel)
+    }
+
+    @objc private func actionClearRecentChannels() {
+        coordinator?.clearRecents()
     }
 
     @objc private func actionToggleQuickSwitcher() {
