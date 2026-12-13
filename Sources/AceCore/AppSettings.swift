@@ -5,22 +5,88 @@ public enum EngineMode: Codable, Sendable, Equatable {
     case remote(host: String, port: UInt16)
 }
 
+public enum UploadCapPreset: String, Codable, Sendable, Equatable, CaseIterable {
+    case unlimited
+    case kb256
+    case kb64
+    case downloadOnly
+
+    public var capKBps: Int? {
+        switch self {
+        case .unlimited:
+            return nil
+        case .kb256:
+            return 256
+        case .kb64:
+            return 64
+        case .downloadOnly:
+            return 16
+        }
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .unlimited:
+            return "Unlimited"
+        case .kb256:
+            return "256 KB/s"
+        case .kb64:
+            return "64 KB/s"
+        case .downloadOnly:
+            return "Download-Only (≤16 KB/s)"
+        }
+    }
+
+    public var shortLabel: String? {
+        switch self {
+        case .unlimited:
+            return nil
+        case .kb256:
+            return "↑≤256 KB/s"
+        case .kb64:
+            return "↑≤64 KB/s"
+        case .downloadOnly:
+            return "Download-Only"
+        }
+    }
+}
+
 public struct AppSettings: Codable, Sendable, Equatable {
     public var engineMode: EngineMode
     public var autoStartVM: Bool
     public var deinterlace: Bool
     public var defaultAudioLang: String
+    public var uploadCap: UploadCapPreset
+
+    private enum CodingKeys: String, CodingKey {
+        case engineMode
+        case autoStartVM
+        case deinterlace
+        case defaultAudioLang
+        case uploadCap
+    }
 
     public init(
         engineMode: EngineMode = .bundledVM,
         autoStartVM: Bool = true,
         deinterlace: Bool = true,
-        defaultAudioLang: String = "en"
+        defaultAudioLang: String = "en",
+        uploadCap: UploadCapPreset = .unlimited
     ) {
         self.engineMode = engineMode
         self.autoStartVM = autoStartVM
         self.deinterlace = deinterlace
         self.defaultAudioLang = defaultAudioLang
+        self.uploadCap = uploadCap
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.engineMode = try container.decode(EngineMode.self, forKey: .engineMode)
+        self.autoStartVM = try container.decode(Bool.self, forKey: .autoStartVM)
+        self.deinterlace = try container.decode(Bool.self, forKey: .deinterlace)
+        self.defaultAudioLang = try container.decode(String.self, forKey: .defaultAudioLang)
+        self.uploadCap = (try? container.decodeIfPresent(UploadCapPreset.self, forKey: .uploadCap)) ?? .unlimited
     }
 
     public static func load(from fileURL: URL? = nil) -> AppSettings {

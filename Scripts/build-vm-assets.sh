@@ -476,6 +476,10 @@ def extract_kernel_and_modules(linux_virt_apk: str, image_out_path: str) -> Tupl
         "virtio-rng",
         "virtio_balloon",
         "af_packet",
+        "sch_htb",
+        "sch_fq_codel",
+        "cls_basic",
+        "em_meta",
     ]
     ordered_rel: List[str] = []
     visited: Set[str] = set()
@@ -540,15 +544,35 @@ def stream_alpine_userland(cpio: NewcCpioWriter, alpine_paths: Dict[str, str]) -
     for usr_sbin_link in ["usr/sbin/ntpd"]:
         cpio.add_symlink(usr_sbin_link, "../../bin/busybox")
 
-    # 2. musl + socat + dynamic libs (libcrypto3, libssl3, readline, libncursesw, ncurses-libs)
+    # 2. musl + socat + tc + dynamic libs (libcrypto3, libssl3, readline, libncursesw, ncurses-libs, iproute2-tc deps)
     skip_exact = {"usr/bin/filan", "usr/bin/procan"}
-    for pkg in ["musl", "libcrypto3", "libssl3", "readline", "libncursesw", "ncurses-libs", "socat"]:
+    for pkg in [
+        "musl",
+        "libcrypto3",
+        "libssl3",
+        "readline",
+        "libncursesw",
+        "ncurses-libs",
+        "socat",
+        "iproute2-tc",
+        "libcap2",
+        "libelf",
+        "zlib",
+        "zstd-libs",
+        "libmnl",
+        "libxtables",
+    ]:
         with tarfile.open(alpine_paths[pkg], "r:gz") as tf:
             for m in tf.getmembers():
                 n = strip_dot_slash(m.name)
                 if not n or n.startswith(".") or n in skip_exact:
                     continue
-                if n.startswith("etc/ssl/ct_log_list") or n.startswith("usr/share/doc") or n.startswith("usr/share/man"):
+                if (
+                    n.startswith("etc/ssl/ct_log_list")
+                    or n.startswith("usr/share/doc")
+                    or n.startswith("usr/share/man")
+                    or (n.startswith("usr/lib/tc/") and n.endswith(".dist"))
+                ):
                     continue
                 if m.isdir():
                     cpio.ensure_dir(n, m.mode or 0o755)
@@ -775,6 +799,7 @@ def write_guest_config_and_init(cpio: NewcCpioWriter, modules_load: List[str], e
     )
     cpio.add_file("etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", mode=0o644)
     cpio.add_file("etc/group", b"root:x:0:\n", mode=0o644)
+    cpio.add_file("usr/share/iproute2/ematch_map", b"4\tmeta\n", mode=0o644)
 
     udhcpc_script = r"""#!/bin/sh
 set -e
@@ -907,6 +932,37 @@ fi
 # E3: Native arm64 vsock -> localhost TCP bridge (6878)
 /usr/bin/socat VSOCK-LISTEN:6878,reuseaddr,fork TCP:127.0.0.1:6878 2>&1 &
 
+# Upload cap shaping on eth0 (HTB + fq_codel + basic/meta pkt_len lt 129) BEFORE LD_LIBRARY_PATH export
+CAP=0
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        aceplay.upload_cap_kbps=*) CAP="${{arg#aceplay.upload_cap_kbps=}}" ;;
+    esac
+done
+case "$CAP" in ''|*[!0-9]*) CAP=0 ;; esac
+ENGINE_UPLOAD_ARGS=""
+if [ "$CAP" -gt 0 ]; then
+    TC=/sbin/tc
+    LEAF_FQ="fq_codel"
+    if [ "$CAP" -lt 32 ]; then LEAF_FQ="fq_codel target 100ms"; fi
+    if $TC qdisc replace dev eth0 root handle 1: htb default 20 \\
+       && $TC class add dev eth0 parent 1: classid 1:10 htb rate 8mbit ceil 8mbit quantum 1514 \\
+       && $TC class add dev eth0 parent 1: classid 1:20 htb rate ${{CAP}}kbps ceil ${{CAP}}kbps quantum 1514 \\
+       && $TC qdisc add dev eth0 parent 1:10 fq_codel \\
+       && $TC qdisc add dev eth0 parent 1:20 $LEAF_FQ \\
+       && $TC filter add dev eth0 parent 1: protocol all prio 1 basic match 'meta(pkt_len lt 129)' flowid 1:10
+    then
+        echo "SHAPING ok cap=${{CAP}}kbps"
+        echo "SHAPING stats tx=$(cat /sys/class/net/eth0/statistics/tx_bytes) $($TC -s class show dev eth0 classid 1:20 | tr '\\n' ' ')"
+        ( while :; do sleep 60; echo "SHAPING stats tx=$(cat /sys/class/net/eth0/statistics/tx_bytes) $($TC -s class show dev eth0 classid 1:20 | tr '\\n' ' ')"; done ) &
+    else
+        $TC qdisc del dev eth0 root 2>/dev/null || true
+        echo "SHAPING fail cap=${{CAP}}kbps"
+    fi
+    EL=$((CAP * 3 / 4)); [ "$EL" -ge 1 ] || EL=1
+    ENGINE_UPLOAD_ARGS="--upload-limit $EL"
+fi
+
 # E23: Probe guest DNS before emitting READY
 DNS_STATUS="warn"
 for i in 1 2 3 4 5; do
@@ -928,11 +984,19 @@ cd /opt/acestream
 
 while :; do
     echo "[init] launching acestreamengine"
+    START_TS=$(date +%s)
     /opt/acestream/acestreamengine \
         --client-console \
         {engine_flags} \
+        $ENGINE_UPLOAD_ARGS \
         --log-file /dev/stderr 2>&1
     rc=$?
+    END_TS=$(date +%s)
+    ELAPSED=$((END_TS - START_TS))
+    if [ -n "$ENGINE_UPLOAD_ARGS" ] && [ "$ELAPSED" -ge 0 ] && [ "$ELAPSED" -lt 10 ]; then
+        echo "WARN upload-limit flag rejected rc=$rc; tc-only"
+        ENGINE_UPLOAD_ARGS=""
+    fi
     echo "[init] acestreamengine exited code=$rc, respawning in 1s"
     sleep 1
 done

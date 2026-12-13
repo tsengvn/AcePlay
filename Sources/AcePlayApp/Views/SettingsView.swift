@@ -111,7 +111,7 @@ struct SettingsView: View {
             }
 
             if selectedModeIsBundled {
-                VStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 10) {
                     prefInfoRow(
                         label: "Engine Status",
                         value: coordinator.engineEndpointSummary
@@ -129,6 +129,23 @@ struct SettingsView: View {
                             }
                     }
 
+                    prefRow(label: "Upload Cap") {
+                        Picker("Upload Cap", selection: uploadCapBinding) {
+                            ForEach(UploadCapPreset.allCases, id: \.self) { preset in
+                                Text(preset.displayTitle).tag(preset)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(width: 205)
+                    }
+
+                    Text("Bundled VM only. Small TCP ACK/control packets stay unthrottled (~2–3% of download rate). Low-seed swarms may buffer more when capped. Changing restarts the engine when idle, or applies on next VM restart while playing.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
                     if coordinator.isRosettaMissing {
                         HStack {
                             Text("Rosetta for Linux VM is not installed")
@@ -142,9 +159,14 @@ struct SettingsView: View {
                         }
                     }
 
-                    HStack {
+                    HStack(spacing: 8) {
                         secondaryButton("Restart VM") {
-                            coordinator.restartEngine(retryStreamAfter: coordinator.uiMode == .playing)
+                            coordinator.restartEngine(retryStreamAfter: coordinator.uiMode == .playing || coordinator.uiMode == .booting)
+                        }
+                        if coordinator.pendingUploadCapRestart {
+                            Text("Applies on next VM restart")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.orange)
                         }
                         Spacer()
                     }
@@ -277,6 +299,18 @@ struct SettingsView: View {
     }
 
     // MARK: - Helpers
+
+    private var uploadCapBinding: Binding<UploadCapPreset> {
+        Binding(
+            get: { coordinator.settings.uploadCap },
+            set: { newValue in
+                guard newValue != coordinator.settings.uploadCap else { return }
+                var updated = coordinator.settings
+                updated.uploadCap = newValue
+                coordinator.saveSettings(updated, restartEngineIfModeChanged: false)
+            }
+        )
+    }
 
     private func loadFromCoordinator() {
         autoStartVM = coordinator.settings.autoStartVM

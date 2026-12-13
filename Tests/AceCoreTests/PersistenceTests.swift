@@ -95,6 +95,101 @@ struct PersistenceTests {
         #expect(AppSettings.load(from: fileURL) == AppSettings())
     }
 
+    @Test("UploadCapPreset properties and AppSettings round-trip across all 4 presets")
+    func uploadCapPresetsRoundTrip() throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("upload-cap-settings.json")
+
+        #expect(UploadCapPreset.allCases == [.unlimited, .kb256, .kb64, .downloadOnly])
+        #expect(UploadCapPreset.unlimited.capKBps == nil)
+        #expect(UploadCapPreset.unlimited.displayTitle == "Unlimited")
+        #expect(UploadCapPreset.unlimited.shortLabel == nil)
+
+        #expect(UploadCapPreset.kb256.capKBps == 256)
+        #expect(UploadCapPreset.kb256.displayTitle == "256 KB/s")
+        #expect(UploadCapPreset.kb256.shortLabel == "↑≤256 KB/s")
+
+        #expect(UploadCapPreset.kb64.capKBps == 64)
+        #expect(UploadCapPreset.kb64.displayTitle == "64 KB/s")
+        #expect(UploadCapPreset.kb64.shortLabel == "↑≤64 KB/s")
+
+        #expect(UploadCapPreset.downloadOnly.capKBps == 16)
+        #expect(UploadCapPreset.downloadOnly.displayTitle == "Download-Only (≤16 KB/s)")
+        #expect(UploadCapPreset.downloadOnly.shortLabel == "Download-Only")
+
+        for preset in UploadCapPreset.allCases {
+            let settings = AppSettings(
+                engineMode: .bundledVM,
+                autoStartVM: true,
+                deinterlace: false,
+                defaultAudioLang: "fr",
+                uploadCap: preset
+            )
+            try settings.save(to: fileURL)
+            let loaded = AppSettings.load(from: fileURL)
+            #expect(loaded == settings)
+            #expect(loaded.uploadCap == preset)
+        }
+    }
+
+    @Test("AppSettings tolerates legacy JSON missing uploadCap and unknown future uploadCap raw values without losing Remote settings")
+    func uploadCapTolerantDecoding() throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent("settings.json")
+
+        // 1. Legacy JSON missing `uploadCap` entirely
+        let legacyJSON = """
+        {
+          "autoStartVM": false,
+          "defaultAudioLang": "de",
+          "deinterlace": false,
+          "engineMode": {
+            "remote": {
+              "host": "192.168.1.55",
+              "port": 6878
+            }
+          }
+        }
+        """
+        try Data(legacyJSON.utf8).write(to: fileURL, options: .atomic)
+        let legacyDecoded = AppSettings.load(from: fileURL)
+        #expect(legacyDecoded == AppSettings(
+            engineMode: .remote(host: "192.168.1.55", port: 6878),
+            autoStartVM: false,
+            deinterlace: false,
+            defaultAudioLang: "de",
+            uploadCap: .unlimited
+        ))
+
+        // 2. Future unknown raw value `"kb128"` must default uploadCap to `.unlimited` while preserving Remote settings
+        let futureUnknownJSON = """
+        {
+          "autoStartVM": false,
+          "defaultAudioLang": "ja",
+          "deinterlace": true,
+          "engineMode": {
+            "remote": {
+              "host": "10.0.0.42",
+              "port": 6879
+            }
+          },
+          "uploadCap": "kb128"
+        }
+        """
+        try Data(futureUnknownJSON.utf8).write(to: fileURL, options: .atomic)
+        let futureDecoded = AppSettings.load(from: fileURL)
+        #expect(futureDecoded == AppSettings(
+            engineMode: .remote(host: "10.0.0.42", port: 6879),
+            autoStartVM: false,
+            deinterlace: true,
+            defaultAudioLang: "ja",
+            uploadCap: .unlimited
+        ))
+    }
+
     @Test("ChannelStore handles concurrent TaskGroup recordPlay, toggleFavorite, and rename safely")
     func channelStoreParallelTaskGroupConcurrency() async throws {
         let dir = makeTempDir()
