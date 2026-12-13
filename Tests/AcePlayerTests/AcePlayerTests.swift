@@ -1068,7 +1068,31 @@ struct AcePlayerTests {
         let expected720On1920 = min(nativeScale, max(0.25, 720.0 / 1080.0))
         #expect(abs(hostView.openGLLayer.contentsScale - expected720On1920) < 0.002)
         #expect(controller.readPropertyStringSync("scale") == "bilinear")
+        #expect(controller.readPropertyStringSync("cscale") == "")
+        #expect(controller.readPropertyStringSync("dscale") == "bilinear")
         #expect(controller.readPropertyStringSync("dither") == "no")
+        #expect(controller.readPropertyStringSync("correct-downscaling") == "no")
+        #expect(controller.readPropertyStringSync("linear-downscaling") == "no")
+        #expect(controller.readPropertyStringSync("sigmoid-upscaling") == "no")
+        #expect(controller.readPropertyStringSync("hdr-compute-peak") == "no")
+
+        hostView.setFrameSize(NSSize(width: 720, height: 1080))
+        controller.setOptions(deinterlaceMode: .auto, audioLang: "en", aspectRatio: "auto", videoResolution: .p480)
+        let splitViewFittedHeight = min(1080.0, 720.0 * 9.0 / 16.0)
+        let expected480OnSplitView = min(nativeScale, max(0.25, 480.0 / splitViewFittedHeight))
+        #expect(abs(hostView.openGLLayer.contentsScale - expected480OnSplitView) < 0.002)
+
+        hostView.setFrameSize(NSSize(width: 4096, height: 2304))
+        #expect(abs(hostView.openGLLayer.contentsScale - 0.25) < 0.002)
+
+        let scaleBeforeZero = hostView.openGLLayer.contentsScale
+        hostView.setFrameSize(.zero)
+        #expect(hostView.openGLLayer.contentsScale.isFinite)
+        #expect(abs(hostView.openGLLayer.contentsScale - scaleBeforeZero) < 0.002)
+
+        hostView.setFrameSize(NSSize(width: 640, height: 360))
+        controller.setOptions(deinterlaceMode: .auto, audioLang: "en", aspectRatio: "auto", videoResolution: .p1080)
+        #expect(abs(hostView.openGLLayer.contentsScale - nativeScale) < 0.002)
 
         // 16:10 MacBook fullscreen (1728x1117, fitted 16:9 height = 972) with 1080p cap -> min(nativeScale, 1080 / 972)
         hostView.setFrameSize(NSSize(width: 1728, height: 1117))
@@ -1087,9 +1111,90 @@ struct AcePlayerTests {
         #expect(controller.readPropertyStringSync("sigmoid-upscaling") == "yes")
         #expect(controller.readPropertyStringSync("hdr-compute-peak") == "auto")
 
-        // .original restores full nativeScale
+        let dummyWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: true
+        )
+        hostView.setFrameSize(NSSize(width: 1024, height: 576))
+        hostView.setMaxRenderPixelHeight(480)
+        let inheritWhileCapped1x = hostView.layer(hostView.openGLLayer, shouldInheritContentsScale: 1.0, from: dummyWindow)
+        #expect(inheritWhileCapped1x == false)
+        #expect(abs(hostView.openGLLayer.contentsScale - (480.0 / 576.0)) < 0.002)
+
+        let inheritWhileCapped2x = hostView.layer(hostView.openGLLayer, shouldInheritContentsScale: 2.0, from: dummyWindow)
+        #expect(inheritWhileCapped2x == false)
+        #expect(abs(hostView.openGLLayer.contentsScale - (480.0 / 576.0)) < 0.002)
+
+        hostView.setMaxRenderPixelHeight(0)
+        #expect(abs(hostView.openGLLayer.contentsScale - nativeScale) < 0.002)
+        hostView.setMaxRenderPixelHeight(-480)
+        #expect(abs(hostView.openGLLayer.contentsScale - nativeScale) < 0.002)
+
+        let inheritWhenUncapped = hostView.layer(hostView.openGLLayer, shouldInheritContentsScale: 1.0, from: dummyWindow)
+        #expect(inheritWhenUncapped == true)
+        #expect(abs(hostView.openGLLayer.contentsScale - 1.0) < 0.002)
+
+        let inheritBackToNative = hostView.layer(hostView.openGLLayer, shouldInheritContentsScale: nativeScale, from: dummyWindow)
+        #expect(inheritBackToNative == true)
+        #expect(abs(hostView.openGLLayer.contentsScale - nativeScale) < 0.002)
+
+        controller.setOptions(deinterlaceMode: .auto, audioLang: "en", aspectRatio: "auto", videoResolution: .p480)
+        #expect(controller.readPropertyStringSync("scale") == "bilinear")
         controller.setOptions(deinterlaceMode: .auto, audioLang: "en", aspectRatio: "auto", videoResolution: .original)
         #expect(abs(hostView.openGLLayer.contentsScale - nativeScale) < 0.002)
+        #expect(controller.readPropertyStringSync("scale") == "lanczos")
+        #expect(controller.readPropertyStringSync("cscale") == "")
+        #expect(controller.readPropertyStringSync("dscale") == "hermite")
+        #expect(controller.readPropertyStringSync("dither") == "fruit")
+        #expect(controller.readPropertyStringSync("correct-downscaling") == "yes")
+        #expect(controller.readPropertyStringSync("linear-downscaling") == "yes")
+        #expect(controller.readPropertyStringSync("sigmoid-upscaling") == "yes")
+        #expect(controller.readPropertyStringSync("hdr-compute-peak") == "auto")
+    }
+
+    @Test("Off-MainActor setOptions dispatches contentsScale safely and 3-arg PlaybackBackend defaults to .original")
+    func offMainActorSetOptionsAndBackendExtensionDefault() async {
+        let (controller, glLayer, nativeScale) = await MainActor.run {
+            let hostView = MPVVideoHostView(frame: NSRect(x: 0, y: 0, width: 1024, height: 576))
+            let ctrl = MPVPlayerController(hostView: hostView)
+            let scale = hostView.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            return (ctrl, hostView.openGLLayer, scale)
+        }
+        defer { controller.shutdownSync(timeoutSeconds: 3.0) }
+
+        let expected480 = min(nativeScale, max(0.25, 480.0 / 576.0))
+        let ranOffMain = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let offMain = !Thread.isMainThread
+                controller.setOptions(deinterlaceMode: .auto, audioLang: "en", aspectRatio: "auto", videoResolution: .p480)
+                continuation.resume(returning: offMain)
+            }
+        }
+        #expect(ranOffMain)
+
+        let cappedOffMain = await waitUntil(timeoutSeconds: 2.0) {
+            abs(glLayer.contentsScale - expected480) < 0.002
+        }
+        #expect(cappedOffMain)
+        #expect(controller.readPropertyStringSync("scale") == "bilinear")
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let backend: any PlaybackBackend = controller
+                backend.setOptions(deinterlaceMode: .auto, audioLang: "en", aspectRatio: "16:9")
+                continuation.resume()
+            }
+        }
+
+        let restoredToOriginal = await waitUntil(timeoutSeconds: 2.0) {
+            abs(glLayer.contentsScale - nativeScale) < 0.002
+        }
+        #expect(restoredToOriginal)
+        #expect(controller.readPropertyStringSync("scale") == "lanczos")
+        let aspectVal = Double(controller.readPropertyStringSync("video-aspect-override") ?? "") ?? 0
+        #expect(abs(aspectVal - (16.0 / 9.0)) < 0.001)
     }
 
     @Test("subs-with-matching-audio=forced suppresses matching EN subtitles while auto-selecting VI subtitles")
@@ -1141,6 +1246,36 @@ struct AcePlayerTests {
         let viSnap = snapshotBox.latest
         #expect(viSnap.audioTracks.first(where: \.isSelected)?.lang == "eng")
         #expect(viSnap.subtitleTracks.first(where: \.isSelected)?.lang == "vie")
+
+        controller.stop()
+        _ = await waitUntil(timeoutSeconds: 2.0) { !snapshotBox.latest.isPlaying }
+
+        controller.setOptions(deinterlaceMode: .auto, audioLang: "und", aspectRatio: "auto", videoResolution: .original)
+        #expect(controller.readPropertyStringSync("alang") == "")
+        #expect(controller.readPropertyStringSync("slang") == "")
+        controller.load(url: URL(string: "http://127.0.0.1:\(server.port)/subs-dual.mkv?lang=und")!)
+
+        let undLoaded = await waitUntil(timeoutSeconds: 5.0) {
+            let s = snapshotBox.latest
+            return !s.audioTracks.isEmpty && s.subtitleTracks.count == 2 && s.subtitleTracks.allSatisfy { !$0.isSelected }
+        }
+        #expect(undLoaded, "Expected no subtitle auto-selected for und; tracks=\(snapshotBox.latest.subtitleTracks)")
+        #expect(controller.readPropertyStringSync("sid") == "no")
+
+        controller.stop()
+        _ = await waitUntil(timeoutSeconds: 2.0) { !snapshotBox.latest.isPlaying }
+
+        controller.setOptions(deinterlaceMode: .auto, audioLang: "fr", aspectRatio: "auto", videoResolution: .original)
+        #expect(controller.readPropertyStringSync("alang") == "fr,fra,fre")
+        #expect(controller.readPropertyStringSync("slang") == "fr,fra,fre")
+        controller.load(url: URL(string: "http://127.0.0.1:\(server.port)/subs-dual.mkv?lang=fr")!)
+
+        let frLoaded = await waitUntil(timeoutSeconds: 5.0) {
+            let s = snapshotBox.latest
+            return !s.audioTracks.isEmpty && s.subtitleTracks.count == 2 && s.subtitleTracks.allSatisfy { !$0.isSelected }
+        }
+        #expect(frLoaded, "Expected no fallback subtitle for unavailable fr; tracks=\(snapshotBox.latest.subtitleTracks)")
+        #expect(controller.readPropertyStringSync("sid") == "no")
         #expect(errorBox.errors.isEmpty)
     }
 }
