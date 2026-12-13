@@ -1,8 +1,33 @@
 # AcePlay
 
-Native macOS Ace Stream player built with Swift 6, embedded `libmpv` (`MPVKit`) with VideoToolbox hardware decoding, and a bundled zero-Docker Linux microVM (`Virtualization.framework`).
+AcePlay is a native macOS 14+ Ace Stream player written in Swift 6. It runs a bundled zero-Docker Linux microVM through `Virtualization.framework` and plays streams with embedded `libmpv` (`MPVKit`) and VideoToolbox hardware decoding.
 
-## Architecture (Locked)
-- **UI:** Concept B — Chromeless IINA-style full-bleed player window, floating `⌘K` Spotlight Quick Switcher, and macOS Menu-Bar engine status item.
-- **Engine:** Bundled zero-Docker Ace Stream Linux microVM (`127.0.0.1:6878`) + Remote Engine fallback.
-- **Player:** Embedded `libmpv` (`MPVKit`) over MPEG-TS (`/ace/getstream`) + Open in VLC fallback.
+## Capabilities (`v0.1` + `v0.2`)
+
+- Concept B chromeless player UI with `⌘K` Quick Switcher, menu bar control, and an Open in VLC fallback.
+- Bundled microVM (`1536 MB` RAM, `127.0.0.1:6878`) and Remote Engine mode.
+- Upload Cap and Download-Only presets (`Unlimited`, `256 KB/s`, `64 KB/s`, `Download-Only <= 16 KB/s`) using guest `tc` HTB with `fq_codel` and `--upload-limit`.
+- Live stream buffering auto-reconnect with `is_live` tracking, a 3-attempt consecutive reconnect budget, and a centered buffering pill.
+- `libmpv` video quality controls with an `sRGB` layer, `target-prim=bt.709` color management, and `Off`/`Auto`/`Force` deinterlacing.
+
+## Build, test, and package
+
+Build the microVM kernel and initramfs assets:
+
+```sh
+./Scripts/build-vm-assets.sh
+```
+
+Run the test suite:
+
+```sh
+swift test --disable-keychain
+```
+
+Build and sign `build/AcePlay.app`:
+
+```sh
+./Scripts/package-app.sh
+```
+
+Pass `--skip-vm-assets` to `./Scripts/package-app.sh` to skip copying `build/vm-assets`.
