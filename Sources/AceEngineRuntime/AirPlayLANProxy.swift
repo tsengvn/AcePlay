@@ -85,7 +85,7 @@ public final class AirPlayLANProxy: @unchecked Sendable {
         _ = Self.ignoreSIGPIPEOnce
 
         guard let components = URLComponents(url: engineBaseURL, resolvingAgainstBaseURL: false),
-              let host = components.host,
+              let host = components.percentEncodedHost,
               !host.isEmpty
         else {
             throw AirPlayLANProxyError.invalidEngineURL
@@ -317,11 +317,13 @@ public final class AirPlayLANProxy: @unchecked Sendable {
 
             activeClientCount += 1
             activeFDs.insert(clientFD)
-            activeConnectionsGroup.enter()
+            let group = activeConnectionsGroup
+            group.enter()
 
             let task = Task.detached(priority: .userInitiated) { [weak self] in
                 guard let self else {
                     _ = Darwin.close(clientFD)
+                    group.leave()
                     return
                 }
                 await self.handleClient(clientFD: clientFD)
@@ -376,7 +378,7 @@ public final class AirPlayLANProxy: @unchecked Sendable {
     ) async {
         var components = URLComponents()
         components.scheme = "http"
-        components.host = engineHost
+        components.percentEncodedHost = engineHost
         components.port = engineBaseURL.port
         components.percentEncodedPath = request.upstreamPath
         components.percentEncodedQuery = request.rawQuery
@@ -435,7 +437,7 @@ public final class AirPlayLANProxy: @unchecked Sendable {
                 var bodyData = Data()
                 bodyData.reserveCapacity(4096)
                 for try await byte in asyncBytes {
-                    if stopped() || Task.isCancelled {
+                    if (bodyData.count & 0xFFF) == 0 && (stopped() || Task.isCancelled) {
                         asyncBytes.task.cancel()
                         return
                     }
@@ -513,7 +515,7 @@ public final class AirPlayLANProxy: @unchecked Sendable {
             var chunk = Data()
             chunk.reserveCapacity(Self.streamChunkSize)
             for try await byte in asyncBytes {
-                if stopped() || Task.isCancelled {
+                if (chunk.count & 0xFFF) == 0 && (stopped() || Task.isCancelled) {
                     asyncBytes.task.cancel()
                     return
                 }
@@ -788,7 +790,7 @@ public final class AirPlayLANProxy: @unchecked Sendable {
         guard let components = URLComponents(string: trimmed),
               let scheme = components.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              let host = components.host?.lowercased()
+              let host = components.percentEncodedHost?.lowercased()
         else {
             return trimmed
         }

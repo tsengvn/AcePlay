@@ -110,7 +110,11 @@ public final class AirPlayCastController: NSObject {
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
         avPlayer.pause()
+        // Toggle allowsExternalPlayback so FigPlayer drops any active AirPlay route before clearing currentItem.
+        avPlayer.allowsExternalPlayback = false
         avPlayer.replaceCurrentItem(with: nil)
+        avPlayer.allowsExternalPlayback = true
+        isExternalPlaybackActive = false
     }
 
     public func startCasting(hlsURL: URL) {
