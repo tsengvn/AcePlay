@@ -478,6 +478,8 @@ def extract_kernel_and_modules(linux_virt_apk: str, image_out_path: str) -> Tupl
         "af_packet",
         "sch_htb",
         "sch_fq_codel",
+        "sch_fq",
+        "tcp_bbr",
         "cls_basic",
         "em_meta",
     ]
@@ -537,7 +539,7 @@ def stream_alpine_userland(cpio: NewcCpioWriter, alpine_paths: Dict[str, str]) -
         "bin/touch", "bin/true", "bin/false", "bin/test", "bin/[",
     ]:
         cpio.add_symlink(link, "busybox")
-    for sbin_link in ["sbin/insmod", "sbin/ip", "sbin/udhcpc", "sbin/ifconfig", "sbin/route"]:
+    for sbin_link in ["sbin/insmod", "sbin/ip", "sbin/udhcpc", "sbin/ifconfig", "sbin/route", "sbin/sysctl"]:
         cpio.add_symlink(sbin_link, "../bin/busybox")
     for usr_bin_link in ["usr/bin/env", "usr/bin/nslookup", "usr/bin/awk", "usr/bin/printf", "usr/bin/wget"]:
         cpio.add_symlink(usr_bin_link, "../../bin/busybox")
@@ -726,6 +728,15 @@ def stream_wheels(cpio: NewcCpioWriter, wheel_paths: List[str]) -> None:
                 cpio.add_file(dst, zf.read(info), mode=mode)
 
 
+def patch_acestream_conf(data: bytes) -> bytes:
+    text = data.decode("utf-8")
+    old = "--slots-manager-use-cpu-limit\n1"
+    new = "--slots-manager-use-cpu-limit\n0"
+    if old not in text:
+        raise RuntimeError("Expected '--slots-manager-use-cpu-limit\\n1' in acestream.conf")
+    return text.replace(old, new, 1).encode("utf-8")
+
+
 def stream_acestream(cpio: NewcCpioWriter, acestream_tar_path: str) -> Dict[str, int]:
     # Pass 1: collect lib/*.so* regular files to deduplicate identical FFmpeg/codec sonames into symlinks (-63 MB)
     so_entries: List[Tuple[str, bytes, int]] = []
@@ -748,6 +759,8 @@ def stream_acestream(cpio: NewcCpioWriter, acestream_tar_path: str) -> Dict[str,
             elif m.isfile():
                 data = tf.extractfile(m).read()
                 mode = m.mode or 0o644
+                if n == "acestream.conf":
+                    data = patch_acestream_conf(data)
                 if n.startswith("lib/") and n.count("/") == 1 and ".so" in posixpath.basename(n):
                     so_entries.append((dst, data, mode))
                 else:
@@ -861,14 +874,20 @@ esac
 """
     cpio.add_file("usr/share/udhcpc/default.script", udhcpc_script.encode("utf-8"), mode=0o755)
 
-    # Verified against real Ace Stream 3.2.11 `acestreamengine --help` inside microVM (E4, S7; never --bind-all)
     default_engine_flags = (
         "--live-cache-type memory "
-        "--live-mem-cache-size 134217728 "
+        "--live-mem-cache-size 209715200 "
         "--live-disk-cache-size 134217728 "
         "--vod-cache-type memory "
-        "--memory-cache-limit 134217728 "
+        "--memory-cache-limit 209715200 "
         "--disk-cache-limit 134217728 "
+        "--live-buffer-time 25 "
+        "--slots-manager-use-cpu-limit 0 "
+        "--startup-max-peers 80 "
+        "--max-peers 80 "
+        "--max-peers-limit 150 "
+        "--upnp-enabled 0 "
+        "--hls-segmenter-use-memory-cache 1 "
         "--disable-sentry"
     )
     engine_flags = f"{default_engine_flags} {extra_engine_flags}".strip()
@@ -910,6 +929,15 @@ while IFS= read -r mod; do
     fi
 done < /etc/modules.load
 
+/sbin/sysctl -w \\
+  net.core.rmem_max=4194304 \\
+  net.core.wmem_max=4194304 \\
+  net.core.rmem_default=524288 \\
+  net.ipv4.udp_rmem_min=65536 \\
+  net.core.netdev_max_backlog=4096 \\
+  net.core.default_qdisc=fq \\
+  net.ipv4.tcp_congestion_control=bbr || true
+
 # Networking: loopback + DHCP daemon (E7, E11)
 ip link set lo up
 ip link set eth0 up 2>/dev/null || true
@@ -930,9 +958,8 @@ fi
 ( while :; do ntpd -n -q -p time.apple.com >/dev/null 2>&1 || true; sleep 120; done ) &
 
 # E3: Native arm64 vsock -> localhost TCP bridge (6878)
-/usr/bin/socat VSOCK-LISTEN:6878,reuseaddr,fork TCP:127.0.0.1:6878 2>&1 &
+/usr/bin/socat -b65536 VSOCK-LISTEN:6878,reuseaddr,fork TCP:127.0.0.1:6878,nodelay 2>&1 &
 
-# Upload cap shaping on eth0 (HTB + fq_codel + basic/meta pkt_len lt 129) BEFORE LD_LIBRARY_PATH export
 CAP=0
 for arg in $(cat /proc/cmdline); do
     case "$arg" in
@@ -945,12 +972,15 @@ if [ "$CAP" -gt 0 ]; then
     TC=/sbin/tc
     LEAF_FQ="fq_codel"
     if [ "$CAP" -lt 32 ]; then LEAF_FQ="fq_codel target 100ms"; fi
+    CTRL_RATE=4
+    if [ "$CAP" -lt "$CTRL_RATE" ]; then CTRL_RATE=$CAP; fi
     if $TC qdisc replace dev eth0 root handle 1: htb default 20 \\
-       && $TC class add dev eth0 parent 1: classid 1:10 htb rate 8mbit ceil 8mbit quantum 1514 \\
-       && $TC class add dev eth0 parent 1: classid 1:20 htb rate ${{CAP}}kbps ceil ${{CAP}}kbps quantum 1514 \\
+       && $TC class add dev eth0 parent 1: classid 1:1 htb rate ${{CAP}}kbps ceil ${{CAP}}kbps quantum 1514 \\
+       && $TC class add dev eth0 parent 1:1 classid 1:10 htb rate ${{CTRL_RATE}}kbps ceil ${{CAP}}kbps quantum 1514 prio 1 \\
+       && $TC class add dev eth0 parent 1:1 classid 1:20 htb rate ${{CAP}}kbps ceil ${{CAP}}kbps quantum 1514 prio 2 \\
        && $TC qdisc add dev eth0 parent 1:10 fq_codel \\
        && $TC qdisc add dev eth0 parent 1:20 $LEAF_FQ \\
-       && $TC filter add dev eth0 parent 1: protocol all prio 1 basic match 'meta(pkt_len lt 129)' flowid 1:10
+       && $TC filter add dev eth0 parent 1: protocol all prio 1 basic match 'meta(pkt_len lt 320)' flowid 1:10
     then
         echo "SHAPING ok cap=${{CAP}}kbps"
         echo "SHAPING stats tx=$(cat /sys/class/net/eth0/statistics/tx_bytes) $($TC -s class show dev eth0 classid 1:20 | tr '\\n' ' ') $($TC -s qdisc show dev eth0 parent 1:20 | tr '\\n' ' ')"
@@ -981,6 +1011,7 @@ export HOME=/root
 export SSL_CERT_FILE=/opt/acestream/data/cacert.pem
 export PYTHONDONTWRITEBYTECODE=1
 cd /opt/acestream
+ulimit -n 8192 || true
 
 while :; do
     echo "[init] launching acestreamengine"

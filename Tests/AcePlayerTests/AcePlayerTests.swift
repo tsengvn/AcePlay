@@ -888,7 +888,65 @@ struct AcePlayerTests {
 
         #expect(gotEOF, "Expected onEndOfFile to fire after partial stream close; latest=\(snapshotBox.latest), errors=\(errorBox.errors)")
         #expect(eofBox.count == 1, "Expected onEndOfFile to fire exactly once, got \(eofBox.count)")
+        #expect(snapshotBox.latest.isPlaying == false)
+        #expect(snapshotBox.latest.isBuffering == false)
+        #expect(snapshotBox.latest.cacheBufferingPercent == nil)
         #expect(errorBox.errors.isEmpty, "Expected no onError on mid-stream EOF, got: \(errorBox.errors)")
+    }
+
+    @Test("MPVPlayerController applies Buffering v2 cache options without FFmpeg reconnect flags")
+    func appliesBufferingV2CacheOptions() async {
+        let controller = await makeTestController()
+        defer { controller.shutdownSync(timeoutSeconds: 3.0) }
+
+        #expect(controller.failedOptions.isEmpty, "Unexpected mpv option failures: \(controller.failedOptions)")
+        #expect(controller.readPropertyStringSync("cache-pause-initial") == "no")
+        let cachePauseWait = Double(controller.readPropertyStringSync("cache-pause-wait") ?? "")
+        #expect(cachePauseWait == 8.0)
+        #expect(controller.readPropertyStringSync("demuxer-max-bytes") == "\(96 * 1024 * 1024)")
+        #expect(controller.readPropertyStringSync("stream-buffer-size") == "\(512 * 1024)")
+        let demuxerLavfO = controller.readPropertyStringSync("demuxer-lavf-o") ?? ""
+        #expect(demuxerLavfO == "protocol_whitelist=http,tcp")
+        #expect(!demuxerLavfO.contains("reconnect"))
+        let streamLavfO = controller.readPropertyStringSync("stream-lavf-o") ?? ""
+        #expect(!streamLavfO.contains("reconnect"))
+    }
+
+    @Test("SnapshotAccumulator debounces estimated-vf-fps and cache-buffering-state transitions")
+    func snapshotAccumulatorDebouncesFpsAndCacheBufferingPercent() {
+        var accumulator = MPVPlayerController.SnapshotAccumulator()
+
+        #expect(accumulator.updateFPS(0) == false)
+        #expect(accumulator.updateFPS(nil) == false)
+        #expect(accumulator.updateFPS(25.0) == true)
+        #expect(accumulator.fps == 25.0)
+        #expect(accumulator.updateFPS(25.4) == false)
+        #expect(accumulator.fps == 25.0)
+        #expect(accumulator.updateFPS(25.5) == true)
+        #expect(accumulator.fps == 25.5)
+        #expect(accumulator.updateFPS(nil) == true)
+        #expect(accumulator.fps == 0)
+        #expect(accumulator.updateFPS(0.2) == true)
+        #expect(accumulator.updateFPS(0) == true)
+        #expect(accumulator.fps == 0)
+
+        #expect(accumulator.updateCacheBufferingPercent(nil) == false)
+        #expect(accumulator.updateCacheBufferingPercent(0) == true)
+        #expect(accumulator.cacheBufferingPercent == 0)
+        #expect(accumulator.updateCacheBufferingPercent(4) == false)
+        #expect(accumulator.cacheBufferingPercent == 0)
+        #expect(accumulator.updateCacheBufferingPercent(5) == true)
+        #expect(accumulator.cacheBufferingPercent == 5)
+        #expect(accumulator.updateCacheBufferingPercent(9) == false)
+        #expect(accumulator.updateCacheBufferingPercent(10) == true)
+        #expect(accumulator.cacheBufferingPercent == 10)
+        #expect(accumulator.updateCacheBufferingPercent(98) == true)
+        #expect(accumulator.updateCacheBufferingPercent(100) == true)
+        #expect(accumulator.cacheBufferingPercent == 100)
+        #expect(accumulator.updateCacheBufferingPercent(0) == true)
+        #expect(accumulator.cacheBufferingPercent == 0)
+        #expect(accumulator.updateCacheBufferingPercent(nil) == true)
+        #expect(accumulator.cacheBufferingPercent == nil)
     }
 
     @Test("Explicit stop() emits STOP rather than EOF so VM restarts never trigger EOF reconnects (F1, F3)")

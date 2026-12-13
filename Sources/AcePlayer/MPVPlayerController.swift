@@ -38,6 +38,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
         case videoAspectOverride = 11
         case demuxerCacheDuration = 12
         case duration = 13
+        case cacheBufferingState = 14
 
         var mpvName: String {
             switch self {
@@ -54,6 +55,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             case .videoAspectOverride: return "video-aspect-override"
             case .demuxerCacheDuration: return "demuxer-cache-duration"
             case .duration: return "duration"
+            case .cacheBufferingState: return "cache-buffering-state"
             }
         }
 
@@ -63,7 +65,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
                 return MPV_FORMAT_FLAG
             case .volume, .estimatedVFFps, .demuxerCacheDuration, .duration:
                 return MPV_FORMAT_DOUBLE
-            case .width, .height:
+            case .width, .height, .cacheBufferingState:
                 return MPV_FORMAT_INT64
             case .videoCodec, .videoAspectOverride:
                 return MPV_FORMAT_STRING
@@ -89,10 +91,11 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
         var securityHardeningError: String? = nil
     }
 
-    private struct SnapshotAccumulator {
+    internal struct SnapshotAccumulator {
         var isIdle: Bool = true
         var isPaused: Bool = false
         var isBuffering: Bool = false
+        var cacheBufferingPercent: Int? = nil
         var demuxerCacheDuration: Double = 0
         var duration: Double = 0
         var volume: Double = 80
@@ -104,6 +107,35 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
         var audioTracks: [MediaTrack] = []
         var subtitleTracks: [MediaTrack] = []
         var aspectRatio: String = "auto"
+
+        mutating func updateFPS(_ newValue: Double?) -> Bool {
+            let sanitized: Double
+            if let value = newValue, value.isFinite, value > 0 {
+                sanitized = value
+            } else {
+                sanitized = 0
+            }
+            guard sanitized != fps else { return false }
+            if sanitized == 0 || fps == 0 || abs(sanitized - fps) >= 0.5 {
+                fps = sanitized
+                return true
+            }
+            return false
+        }
+
+        mutating func updateCacheBufferingPercent(_ newValue: Int?) -> Bool {
+            let normalized = newValue.map { max(0, min(100, $0)) }
+            guard normalized != cacheBufferingPercent else { return false }
+            guard let next = normalized, let current = cacheBufferingPercent else {
+                cacheBufferingPercent = normalized
+                return true
+            }
+            if next == 0 || next == 100 || abs(next - current) >= 5 {
+                cacheBufferingPercent = next
+                return true
+            }
+            return false
+        }
 
         func build() -> PlaybackSnapshot {
             PlaybackSnapshot(
@@ -120,7 +152,8 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
                 subtitleTracks: subtitleTracks,
                 aspectRatio: aspectRatio,
                 demuxerCacheDuration: demuxerCacheDuration,
-                duration: duration
+                duration: duration,
+                cacheBufferingPercent: cacheBufferingPercent
             )
         }
     }
@@ -177,9 +210,10 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             ("deinterlace", "auto"),
             ("subs-with-matching-audio", "forced"),
             ("cache", "yes"),
-            ("demuxer-max-bytes", "64MiB"),
+            ("demuxer-max-bytes", "96MiB"),
+            ("stream-buffer-size", "512KiB"),
             ("cache-pause-initial", "no"),
-            ("cache-pause-wait", "4"),
+            ("cache-pause-wait", "8"),
             ("network-timeout", "30"),
             ("volume", "80"),
         ]
@@ -520,6 +554,8 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
 
             case MPV_EVENT_END_FILE:
                 accumulator.isBuffering = false
+                accumulator.cacheBufferingPercent = nil
+                accumulator.isIdle = true
                 if let data = event.data {
                     let endFile = data.assumingMemoryBound(to: mpv_event_end_file.self).pointee
                     switch endFile.reason {
@@ -538,6 +574,8 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
 
             case MPV_EVENT_SHUTDOWN:
                 accumulator.isIdle = true
+                accumulator.isBuffering = false
+                accumulator.cacheBufferingPercent = nil
                 snapshotChanged = true
                 break
 
@@ -564,7 +602,11 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
         switch prop {
         case .idleActive:
             if propEvent.format == MPV_FORMAT_FLAG, let ptr = propEvent.data {
-                accumulator.isIdle = ptr.assumingMemoryBound(to: CInt.self).pointee != 0
+                let isIdle = ptr.assumingMemoryBound(to: CInt.self).pointee != 0
+                accumulator.isIdle = isIdle
+                if isIdle {
+                    accumulator.cacheBufferingPercent = nil
+                }
                 return true
             }
 
@@ -576,10 +618,15 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
 
         case .pausedForCache:
             if propEvent.format == MPV_FORMAT_FLAG, let ptr = propEvent.data {
-                accumulator.isBuffering = ptr.assumingMemoryBound(to: CInt.self).pointee != 0
+                let isBuffering = ptr.assumingMemoryBound(to: CInt.self).pointee != 0
+                accumulator.isBuffering = isBuffering
+                if !isBuffering {
+                    accumulator.cacheBufferingPercent = nil
+                }
                 return true
             } else if propEvent.format == MPV_FORMAT_NONE {
                 accumulator.isBuffering = false
+                accumulator.cacheBufferingPercent = nil
                 return true
             }
 
@@ -615,11 +662,9 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
 
         case .estimatedVFFps:
             if propEvent.format == MPV_FORMAT_DOUBLE, let ptr = propEvent.data {
-                accumulator.fps = ptr.assumingMemoryBound(to: Double.self).pointee
-                return true
+                return accumulator.updateFPS(ptr.assumingMemoryBound(to: Double.self).pointee)
             } else if propEvent.format == MPV_FORMAT_NONE {
-                accumulator.fps = 0
-                return true
+                return accumulator.updateFPS(nil)
             }
 
         case .videoCodec:
@@ -690,6 +735,14 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             } else if propEvent.format == MPV_FORMAT_NONE, accumulator.duration != 0 {
                 accumulator.duration = 0
                 return true
+            }
+
+        case .cacheBufferingState:
+            if propEvent.format == MPV_FORMAT_INT64, let ptr = propEvent.data {
+                let percent = Int(ptr.assumingMemoryBound(to: Int64.self).pointee)
+                return accumulator.updateCacheBufferingPercent(accumulator.isBuffering ? percent : nil)
+            } else if propEvent.format == MPV_FORMAT_NONE {
+                return accumulator.updateCacheBufferingPercent(nil)
             }
         }
 

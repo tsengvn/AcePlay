@@ -28,6 +28,17 @@ struct PlayerRootView: View {
         shouldKeepHUDVisible || isHUDVisible
     }
 
+    private var shouldShowBufferingOverlay: Bool {
+        guard coordinator.uiMode == .playing, !coordinator.isAirPlayActive else {
+            return false
+        }
+        if coordinator.playbackSnapshot.isBuffering {
+            return true
+        }
+        let status = coordinator.currentStats?.status
+        return status == .buf || status == .prebuf
+    }
+
     var body: some View {
         ZStack {
             // Full-bleed dark canvas & embedded libmpv video surface
@@ -64,7 +75,7 @@ struct PlayerRootView: View {
             }
 
             // Centered buffering overlay outside the auto-hiding HUD (F4, F16)
-            if coordinator.uiMode == .playing && coordinator.playbackSnapshot.isBuffering {
+            if shouldShowBufferingOverlay {
                 bufferingOverlayPill
                     .allowsHitTesting(false)
                     .transition(.opacity)
@@ -649,14 +660,19 @@ struct PlayerRootView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
+    private var bufferingOverlayLabel: String {
+        let status = coordinator.currentStats?.status
+        if status == .buf || status == .prebuf {
+            return coordinator.tr("Waiting for peers…", "Đang chờ nguồn…")
+        }
+        return coordinator.l10n.buffering(percent: coordinator.playbackSnapshot.cacheBufferingPercent)
+    }
+
     private var bufferingOverlayPill: some View {
-        let label = coordinator.currentStats?.status == .buf
-            ? coordinator.tr("Waiting for peers…", "Đang chờ nguồn…")
-            : coordinator.tr("Buffering…", "Đang tải đệm…")
-        return HStack(spacing: 10) {
+        HStack(spacing: 10) {
             ProgressView()
                 .controlSize(.small)
-            Text(label)
+            Text(bufferingOverlayLabel)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.white.opacity(0.94))
         }

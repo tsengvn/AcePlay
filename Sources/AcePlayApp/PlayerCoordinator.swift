@@ -70,6 +70,12 @@ public final class PlayerCoordinator {
         case postStartPollFailures(Error)
     }
 
+    private enum ReconnectBufferWaitResult {
+        case reload
+        case staleSession
+        case cancelled
+    }
+
     // MARK: - Owned Services
 
     public var settings: AppSettings
@@ -190,14 +196,10 @@ public final class PlayerCoordinator {
             Task { @MainActor [weak self] in
                 guard let self, !self.isAirPlayActive else { return }
                 self.playbackSnapshot = snapshot
-                if self.uiMode == .playing {
-                    if self.reconnectBudget.recordPlaybackHealth(
-                        isPlaying: snapshot.isPlaying,
-                        isBuffering: snapshot.isBuffering
-                    ) {
-                        self.didAttemptVMRecoveryForCurrentStream = false
-                    }
-                }
+                self.recordPlaybackHealthIfEligible(
+                    isPlaying: snapshot.isPlaying,
+                    isBuffering: snapshot.isBuffering
+                )
             }
         }
         player.onError = { [weak self] message in
@@ -233,14 +235,10 @@ public final class PlayerCoordinator {
         airPlayController.onPlaybackStateChanged = { [weak self] isPlaying, isPaused, isBuffering in
             guard let self, self.isAirPlayActive else { return }
             self.updateAirPlaySnapshot(isPlaying: isPlaying, isPaused: isPaused, isBuffering: isBuffering)
-            if self.uiMode == .playing {
-                if self.reconnectBudget.recordPlaybackHealth(
-                    isPlaying: isPlaying,
-                    isBuffering: isBuffering
-                ) {
-                    self.didAttemptVMRecoveryForCurrentStream = false
-                }
-            }
+            self.recordPlaybackHealthIfEligible(
+                isPlaying: isPlaying,
+                isBuffering: isBuffering
+            )
         }
         airPlayController.onItemFailed = { [weak self] _ in
             self?.handleAirPlayPlaybackFailed()
@@ -335,7 +333,22 @@ public final class PlayerCoordinator {
                     if let statsIsLive = stats.isLive {
                         self.isCurrentStreamLive = statsIsLive
                     }
-                    self.reloadActivePlayback(session: session)
+                    if stats.status == .buf || stats.status == .prebuf {
+                        switch await self.waitForEngineBufferBeforeReload(
+                            client: client,
+                            session: session,
+                            generation: myGen
+                        ) {
+                        case .reload:
+                            self.reloadActivePlayback(session: session)
+                        case .staleSession:
+                            self.retryCurrentStream(resetVMRecovery: false, resetReconnectBudget: false, showWindow: false)
+                        case .cancelled:
+                            return
+                        }
+                    } else {
+                        self.reloadActivePlayback(session: session)
+                    }
                 } catch AceEngineError.staleSession {
                     guard !Task.isCancelled, self.streamGeneration == myGen else { return }
                     self.retryCurrentStream(resetVMRecovery: false, resetReconnectBudget: false, showWindow: false)
@@ -375,6 +388,67 @@ public final class PlayerCoordinator {
                 }
             }
         }
+    }
+
+    private func recordPlaybackHealthIfEligible(
+        isPlaying: Bool,
+        isBuffering: Bool,
+        engineStatsReady: Bool = true
+    ) {
+        guard uiMode == .playing, reconnectTask == nil, engineStatsReady else { return }
+        if reconnectBudget.recordPlaybackHealth(isPlaying: isPlaying, isBuffering: isBuffering) {
+            didAttemptVMRecoveryForCurrentStream = false
+        }
+    }
+
+    private func waitForEngineBufferBeforeReload(
+        client: AceEngineClient,
+        session: AceStreamSession,
+        generation myGen: UInt64,
+        maxAttempts: Int = 12
+    ) async -> ReconnectBufferWaitResult {
+        for _ in 0..<maxAttempts {
+            do {
+                try await Task.sleep(for: .seconds(1))
+            } catch {
+                return .cancelled
+            }
+
+            guard !Task.isCancelled, streamGeneration == myGen, uiMode == .playing else {
+                return .cancelled
+            }
+
+            do {
+                let polled = try await client.fetchStats(statURL: session.statURL)
+                guard !Task.isCancelled, streamGeneration == myGen, uiMode == .playing else {
+                    return .cancelled
+                }
+                currentStats = polled
+                if let statsIsLive = polled.isLive {
+                    isCurrentStreamLive = statsIsLive
+                }
+                if polled.status == .dl {
+                    return .reload
+                }
+            } catch AceEngineError.staleSession {
+                guard !Task.isCancelled, streamGeneration == myGen else {
+                    return .cancelled
+                }
+                return .staleSession
+            } catch is CancellationError {
+                return .cancelled
+            } catch {
+                guard !Task.isCancelled, streamGeneration == myGen, uiMode == .playing else {
+                    return .cancelled
+                }
+                return .reload
+            }
+        }
+
+        guard !Task.isCancelled, streamGeneration == myGen, uiMode == .playing else {
+            return .cancelled
+        }
+        return .reload
     }
 
     // MARK: - Computed Display Properties
@@ -1000,12 +1074,11 @@ public final class PlayerCoordinator {
                     }
 
                     if hasStartedPlayback {
-                        if reconnectBudget.recordPlaybackHealth(
+                        recordPlaybackHealthIfEligible(
                             isPlaying: playbackSnapshot.isPlaying,
-                            isBuffering: playbackSnapshot.isBuffering
-                        ) {
-                            didAttemptVMRecoveryForCurrentStream = false
-                        }
+                            isBuffering: playbackSnapshot.isBuffering,
+                            engineStatsReady: stats.status == .dl
+                        )
                         let cacheSecs = String(format: "%.2f", playbackSnapshot.demuxerCacheDuration)
                         Self.logger.debug(
                             "poll status=\(stats.status.rawValue, privacy: .public) peers=\(stats.peers) downKBps=\(stats.speedDownKBps) demuxerCacheDuration=\(cacheSecs, privacy: .public)s buffering=\(self.playbackSnapshot.isBuffering)"

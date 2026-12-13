@@ -145,6 +145,16 @@ struct VMAssetManifestTests {
         #expect(manifest.acestream.dedupSymlinkCount >= 10)
         #expect(!manifest.python.wheels.isEmpty)
         #expect(!manifest.kernel.modulesLoadOrder.isEmpty)
+        #expect(manifest.kernel.modulesLoadOrder.contains { $0.hasSuffix("/sch_fq.ko") })
+        #expect(manifest.kernel.modulesLoadOrder.contains { $0.hasSuffix("/tcp_bbr.ko") })
+        let engineFlags = try #require(manifest.acestream.engineFlags)
+        #expect(engineFlags.contains("--live-buffer-time 25"))
+        #expect(engineFlags.contains("--live-mem-cache-size 209715200"))
+        #expect(engineFlags.contains("--memory-cache-limit 209715200"))
+        #expect(engineFlags.contains("--slots-manager-use-cpu-limit 0"))
+        #expect(engineFlags.contains("--startup-max-peers 80"))
+        #expect(engineFlags.contains("--max-peers 80"))
+        #expect(engineFlags.contains("--max-peers-limit 150"))
     }
 
     @Test("AceEngineClient decodes all 7 real 3.2.11 golden fixtures and rebases IPv4/IPv6 URLs")

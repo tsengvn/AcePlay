@@ -36,6 +36,7 @@ public struct PlaybackSnapshot: Sendable, Equatable {
     public let isPlaying: Bool
     public let isPaused: Bool
     public let isBuffering: Bool
+    public var cacheBufferingPercent: Int?
     public let demuxerCacheDuration: Double
     public let duration: Double
     public let volume: Double
@@ -62,11 +63,13 @@ public struct PlaybackSnapshot: Sendable, Equatable {
         subtitleTracks: [MediaTrack] = [],
         aspectRatio: String = "auto",
         demuxerCacheDuration: Double = 0,
-        duration: Double = 0
+        duration: Double = 0,
+        cacheBufferingPercent: Int? = nil
     ) {
         self.isPlaying = isPlaying
         self.isPaused = isPaused
         self.isBuffering = isBuffering
+        self.cacheBufferingPercent = cacheBufferingPercent
         self.demuxerCacheDuration = demuxerCacheDuration
         self.duration = duration
         self.volume = volume

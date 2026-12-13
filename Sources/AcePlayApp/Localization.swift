@@ -30,6 +30,13 @@ public struct L10n: Sendable {
             : "Stream interrupted — reconnecting (\(attempt)/\(maxAttempts))…"
     }
 
+    public func buffering(percent: Int?) -> String {
+        if let percent, (1..<100).contains(percent) {
+            return self("Buffering \(percent)%…", "Đang tải đệm \(percent)%…")
+        }
+        return self("Buffering…", "Đang tải đệm…")
+    }
+
     public func audioLabel(_ trackTitle: String) -> String {
         lang == .vietnamese ? "Âm thanh: \(trackTitle)" : "Audio: \(trackTitle)"
     }
