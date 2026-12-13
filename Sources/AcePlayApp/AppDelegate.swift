@@ -181,7 +181,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let symbolName: String
         switch coordinator.engineState {
         case .ready:
-            symbolName = coordinator.isEngineDNSDegraded ? "exclamationmark.triangle" : "dot.radiowaves.left.and.right"
+            if coordinator.isAirPlayActive {
+                symbolName = "airplayvideo"
+            } else {
+                symbolName = coordinator.isEngineDNSDegraded ? "exclamationmark.triangle" : "dot.radiowaves.left.and.right"
+            }
         case .booting:
             symbolName = "arrow.triangle.2.circlepath"
         case .rosettaMissing, .error:
@@ -428,6 +432,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             _ = coordinator.engineState
             _ = coordinator.engineStateLabel
             _ = coordinator.isEngineDNSDegraded
+            _ = coordinator.isAirPlayActive
             _ = coordinator.isFloatOnTop
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in

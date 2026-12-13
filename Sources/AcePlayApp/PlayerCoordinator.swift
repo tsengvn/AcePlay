@@ -75,6 +75,7 @@ public final class PlayerCoordinator {
     public let channelStore: ChannelStore
     public let hostView: MPVVideoHostView
     public let player: MPVPlayerController
+    public let airPlayController: AirPlayCastController
 
     @ObservationIgnored private var engineProvider: (any AceEngineProvider)?
     @ObservationIgnored private var engineClient: AceEngineClient?
@@ -83,6 +84,9 @@ public final class PlayerCoordinator {
     @ObservationIgnored private var activeUploadCap: UploadCapPreset?
     @ObservationIgnored private var activeSession: AceStreamSession?
     @ObservationIgnored private var activeSource: AceStreamSource?
+    @ObservationIgnored private var airPlayProxy: AirPlayLANProxy?
+    @ObservationIgnored private var airPlayTransitionTask: Task<Void, Never>?
+    @ObservationIgnored private var currentAirPlayHLSURL: URL?
     @ObservationIgnored private var streamGeneration: UInt64 = 0
     @ObservationIgnored private var engineEpoch: UInt64 = 0
     @ObservationIgnored private var didAttemptVMRecoveryForCurrentStream: Bool = false
@@ -134,6 +138,8 @@ public final class PlayerCoordinator {
     public var isSettingsPresented: Bool = false
     public var settingsTab: SettingsTab = .engine
     public var isTrackPopoverOpen: Bool = false
+    public var isAirPlayActive: Bool = false
+    public var isRoutePickerPresented: Bool = false
     public var isFloatOnTop: Bool = false
     public var transientNotice: String?
 
@@ -157,15 +163,17 @@ public final class PlayerCoordinator {
         let videoHost = MPVVideoHostView(frame: NSRect(x: 0, y: 0, width: 1024, height: 576))
         self.hostView = videoHost
         self.player = MPVPlayerController(hostView: videoHost)
+        self.airPlayController = AirPlayCastController()
 
         self.bootSteps = Self.makeInitialBootSteps(for: settings.engineMode)
         wirePlayerCallbacks()
+        wireAirPlayCallbacks()
     }
 
     private func wirePlayerCallbacks() {
         player.onSnapshot = { [weak self] snapshot in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.isAirPlayActive else { return }
                 self.playbackSnapshot = snapshot
                 if self.uiMode == .playing {
                     if self.reconnectBudget.recordPlaybackHealth(
@@ -179,7 +187,7 @@ public final class PlayerCoordinator {
         }
         player.onError = { [weak self] message in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.isAirPlayActive else { return }
                 if self.uiMode == .playing {
                     self.scheduleBoundedReconnect(.playbackError(message))
                 } else {
@@ -189,7 +197,7 @@ public final class PlayerCoordinator {
         }
         player.onEndOfFile = { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.isAirPlayActive else { return }
                 guard self.uiMode == .playing, self.activeSession != nil else { return }
                 if !self.isCurrentStreamLive && self.playbackSnapshot.duration > 0 {
                     // Treat EOF as finished VOD only when both stats and mpv confirm finite VOD.
@@ -200,6 +208,30 @@ public final class PlayerCoordinator {
                     self.scheduleBoundedReconnect(.endOfFile)
                 }
             }
+        }
+    }
+
+    private func wireAirPlayCallbacks() {
+        airPlayController.onExternalPlaybackActiveChanged = { [weak self] active in
+            self?.handleExternalPlaybackChanged(active)
+        }
+        airPlayController.onPlaybackStateChanged = { [weak self] isPlaying, isPaused, isBuffering in
+            guard let self, self.isAirPlayActive else { return }
+            self.updateAirPlaySnapshot(isPlaying: isPlaying, isPaused: isPaused, isBuffering: isBuffering)
+            if self.uiMode == .playing {
+                if self.reconnectBudget.recordPlaybackHealth(
+                    isPlaying: isPlaying,
+                    isBuffering: isBuffering
+                ) {
+                    self.didAttemptVMRecoveryForCurrentStream = false
+                }
+            }
+        }
+        airPlayController.onItemFailed = { [weak self] _ in
+            self?.handleAirPlayPlaybackFailed()
+        }
+        airPlayController.onRequestLiveReload = { [weak self] in
+            self?.reloadAirPlayStream()
         }
     }
 
@@ -272,7 +304,7 @@ public final class PlayerCoordinator {
             case .playbackError, .endOfFile:
                 guard self.uiMode == .playing, let session = self.activeSession else { return }
                 guard let client = self.engineClient else {
-                    self.player.load(url: session.playbackURL)
+                    self.reloadActivePlayback(session: session)
                     return
                 }
                 do {
@@ -282,7 +314,7 @@ public final class PlayerCoordinator {
                     if let statsIsLive = stats.isLive {
                         self.isCurrentStreamLive = statsIsLive
                     }
-                    self.player.load(url: session.playbackURL)
+                    self.reloadActivePlayback(session: session)
                 } catch AceEngineError.staleSession {
                     guard !Task.isCancelled, self.streamGeneration == myGen else { return }
                     self.retryCurrentStream(resetVMRecovery: false, resetReconnectBudget: false, showWindow: false)
@@ -295,13 +327,13 @@ public final class PlayerCoordinator {
                         self.teardownActiveStreamSession()
                         self.handleStreamError(engineError)
                     } else {
-                        self.player.load(url: session.playbackURL)
+                        self.reloadActivePlayback(session: session)
                     }
                 } catch is CancellationError {
                     return
                 } catch {
                     guard !Task.isCancelled, self.streamGeneration == myGen, self.uiMode == .playing else { return }
-                    self.player.load(url: session.playbackURL)
+                    self.reloadActivePlayback(session: session)
                 }
 
             case .postStartStaleSession:
@@ -318,7 +350,7 @@ public final class PlayerCoordinator {
                     self.teardownActiveStreamSession()
                     self.handleStreamError(engineError)
                 } else {
-                    self.player.load(url: session.playbackURL)
+                    self.reloadActivePlayback(session: session)
                 }
             }
         }
@@ -655,6 +687,7 @@ public final class PlayerCoordinator {
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
 
+        stopAirPlayCastingAndProxy(rearmStandby: false)
         player.stop()
         isTrackPopoverOpen = false
 
@@ -693,6 +726,8 @@ public final class PlayerCoordinator {
         }
         if resetReconnectBudget {
             reconnectBudget.reset()
+        } else {
+            _ = reconnectBudget.recordPlaybackHealth(isPlaying: false, isBuffering: false)
         }
 
         reconnectTask?.cancel()
@@ -701,6 +736,17 @@ public final class PlayerCoordinator {
         streamTask = nil
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
+
+        airPlayTransitionTask?.cancel()
+        airPlayTransitionTask = nil
+        currentAirPlayHLSURL = nil
+        if airPlayController.isExternalPlaybackActive {
+            // Keep FigPlayer armed across channel switches so AirPlay stays engaged.
+            airPlayController.stopCasting(rearmStandby: true)
+            isAirPlayActive = true
+        } else {
+            stopAirPlayCastingAndProxy(rearmStandby: false)
+        }
 
         player.stop()
         isPalettePresented = false
@@ -766,9 +812,19 @@ public final class PlayerCoordinator {
             updateBootStep(index: 1, status: .active, detail: "Requesting stream session…")
             bootProgressText = "Connecting to P2P swarm…"
 
-            // 4. Generate fresh pid & startStream (P2-19: delegate all sources including .localFile to AceEngineClient)
+            // 4. Generate fresh pid & startStream (or startHLSStream when AirPlay is already active)
             let pid = UUID().uuidString
-            let session = try await client.startStream(source: source, pid: pid)
+            let startedAsAirPlay = airPlayController.isExternalPlaybackActive || isAirPlayActive
+            let session: AceStreamSession
+            if startedAsAirPlay {
+                session = try await client.startHLSStream(
+                    source: source,
+                    pid: pid,
+                    preferredAudioLanguage: preferredAirPlayAudioLanguage()
+                )
+            } else {
+                session = try await client.startStream(source: source, pid: pid)
+            }
 
             guard myGen == streamGeneration, !Task.isCancelled else {
                 Task.detached {
@@ -781,13 +837,14 @@ public final class PlayerCoordinator {
             hasActiveSession = true
             isCurrentStreamLive = session.isLive
 
-            // 5. Poll fetchStats(statURL:) every 1 s, waiting for status == .dl before player.load
+            // 5. Poll fetchStats(statURL:) every 1 s, reading activeSession dynamically for mid-stream AirPlay handoffs
             var hasStartedPlayback = false
             var consecutivePollFailures = 0
 
             while !Task.isCancelled && myGen == streamGeneration {
+                guard let currentSession = self.activeSession else { break }
                 do {
-                    let stats = try await client.fetchStats(statURL: session.statURL)
+                    let stats = try await client.fetchStats(statURL: currentSession.statURL)
                     guard myGen == streamGeneration, !Task.isCancelled else { return }
 
                     consecutivePollFailures = 0
@@ -835,13 +892,40 @@ public final class PlayerCoordinator {
                             bootProgressFraction = 1.0
                             bootProgressText = "Ready · \(downStr)"
 
-                            // 6. Wait until stats.status == .dl BEFORE calling player.load!
-                            player.setOptions(
-                                deinterlaceMode: settings.deinterlaceMode,
-                                audioLang: settings.defaultAudioLang,
-                                aspectRatio: playbackSnapshot.aspectRatio
-                            )
-                            player.load(url: session.playbackURL)
+                            // 6. Wait until stats.status == .dl BEFORE starting local mpv or AirPlay playback
+                            if airPlayController.isExternalPlaybackActive || isAirPlayActive {
+                                let proxy = try ensureAirPlayProxy(engineBaseURL: baseURL)
+                                let castSession: AceStreamSession
+                                if startedAsAirPlay {
+                                    castSession = currentSession
+                                } else {
+                                    let hlsSource: AceStreamSource = currentSession.infohash.isEmpty
+                                        ? source
+                                        : .infohash(currentSession.infohash)
+                                    castSession = try await client.startHLSStream(
+                                        source: hlsSource,
+                                        pid: UUID().uuidString,
+                                        preferredAudioLanguage: preferredAirPlayAudioLanguage()
+                                    )
+                                    guard myGen == streamGeneration, !Task.isCancelled else { return }
+                                    activeSession = castSession
+                                }
+                                guard let lanHLSURL = proxy.proxyURL(for: castSession.playbackURL) else {
+                                    throw AirPlayLANProxyError.invalidEngineURL
+                                }
+                                isAirPlayActive = true
+                                currentAirPlayHLSURL = lanHLSURL
+                                airPlayController.setVolume(playbackSnapshot.volume, muted: playbackSnapshot.isMuted)
+                                airPlayController.startCasting(hlsURL: lanHLSURL)
+                            } else {
+                                player.setOptions(
+                                    deinterlaceMode: settings.deinterlaceMode,
+                                    audioLang: settings.defaultAudioLang,
+                                    aspectRatio: playbackSnapshot.aspectRatio
+                                )
+                                player.load(url: currentSession.playbackURL)
+                                airPlayController.armStandby()
+                            }
                             uiMode = .playing
                             hasStartedPlayback = true
 
@@ -1200,6 +1284,7 @@ public final class PlayerCoordinator {
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
 
+        stopAirPlayCastingAndProxy(rearmStandby: false)
         player.stop()
         let oldSession = activeSession
         let oldClient = engineClient
@@ -1262,14 +1347,14 @@ public final class PlayerCoordinator {
             }
 
             // If a stream is active, verify stats advance within 10s
-            guard self.uiMode == .playing, let session = self.activeSession else { return }
+            guard self.uiMode == .playing, self.activeSession != nil else { return }
             let baselineBytes = self.currentStats?.downloadedBytes ?? -1
             let deadline = Date().addingTimeInterval(10.0)
 
             while Date() < deadline {
-                guard currentGen == self.streamGeneration, !Task.isCancelled else { return }
+                guard currentGen == self.streamGeneration, !Task.isCancelled, let polledSession = self.activeSession else { return }
                 do {
-                    let stats = try await client.fetchStats(statURL: session.statURL)
+                    let stats = try await client.fetchStats(statURL: polledSession.statURL)
                     self.currentStats = stats
                     if let statsIsLive = stats.isLive {
                         self.isCurrentStreamLive = statsIsLive
@@ -1299,7 +1384,8 @@ public final class PlayerCoordinator {
             return
         }
 
-        // Stop mpv FIRST before handing off to VLC
+        // Stop AirPlay/proxy and mpv FIRST before handing off to VLC
+        stopAirPlayCastingAndProxy(rearmStandby: false)
         player.stop()
         isTrackPopoverOpen = false
 
@@ -1311,34 +1397,276 @@ public final class PlayerCoordinator {
         }
     }
 
+    // MARK: - AirPlay Transitions & Proxy Management
+
+    private func preferredAirPlayAudioLanguage() -> String? {
+        let selectedLang = playbackSnapshot.audioTracks.first(where: \.isSelected)?.lang
+        return AceEngineClient.normalizeAudioLanguageToISO639_2(selectedLang)
+            ?? AceEngineClient.normalizeAudioLanguageToISO639_2(settings.defaultAudioLang)
+    }
+
+    private func ensureAirPlayProxy(engineBaseURL: URL) throws -> AirPlayLANProxy {
+        if let existing = airPlayProxy, existing.engineBaseURL == engineBaseURL {
+            return existing
+        }
+        airPlayProxy?.stop()
+        let proxy = try AirPlayLANProxy(engineBaseURL: engineBaseURL)
+        proxy.start()
+        airPlayProxy = proxy
+        return proxy
+    }
+
+    private func stopAirPlayCastingAndProxy(rearmStandby: Bool, cancelTransitionTask: Bool = true) {
+        if cancelTransitionTask {
+            airPlayTransitionTask?.cancel()
+            airPlayTransitionTask = nil
+        }
+        currentAirPlayHLSURL = nil
+        isAirPlayActive = false
+        airPlayProxy?.stop()
+        airPlayProxy = nil
+        if rearmStandby {
+            airPlayController.stopCasting(rearmStandby: true)
+        } else {
+            airPlayController.disarm()
+        }
+    }
+
+    private func updateAirPlaySnapshot(
+        isPlaying: Bool? = nil,
+        isPaused: Bool? = nil,
+        isBuffering: Bool? = nil,
+        volume: Double? = nil,
+        isMuted: Bool? = nil
+    ) {
+        let current = playbackSnapshot
+        playbackSnapshot = PlaybackSnapshot(
+            isPlaying: isPlaying ?? current.isPlaying,
+            isPaused: isPaused ?? current.isPaused,
+            isBuffering: isBuffering ?? current.isBuffering,
+            volume: volume ?? current.volume,
+            isMuted: isMuted ?? current.isMuted,
+            videoWidth: current.videoWidth,
+            videoHeight: current.videoHeight,
+            fps: current.fps,
+            videoCodec: current.videoCodec,
+            audioTracks: current.audioTracks,
+            subtitleTracks: current.subtitleTracks,
+            aspectRatio: current.aspectRatio,
+            demuxerCacheDuration: current.demuxerCacheDuration,
+            duration: current.duration
+        )
+    }
+
+    private func handleExternalPlaybackChanged(_ active: Bool) {
+        if active {
+            guard uiMode == .playing,
+                  let session = activeSession,
+                  let client = engineClient,
+                  let baseURL = engineBaseURL,
+                  !isAirPlayActive
+            else {
+                return
+            }
+
+            airPlayTransitionTask?.cancel()
+            isAirPlayActive = true
+            isTrackPopoverOpen = false
+            airPlayController.setVolume(playbackSnapshot.volume, muted: playbackSnapshot.isMuted)
+            updateAirPlaySnapshot(isPlaying: false, isPaused: false, isBuffering: true)
+            // Stop mpv so its HTTP stream socket closes; do NOT call stopStream on the old pid so the P2P swarm stays hot.
+            player.stop()
+
+            let myGen = streamGeneration
+            let preferredLang = preferredAirPlayAudioLanguage()
+            let hlsSource: AceStreamSource = session.infohash.isEmpty
+                ? (activeSource ?? .infohash(session.infohash))
+                : .infohash(session.infohash)
+
+            airPlayTransitionTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let proxy = try self.ensureAirPlayProxy(engineBaseURL: baseURL)
+                    let hlsSession = try await client.startHLSStream(
+                        source: hlsSource,
+                        pid: UUID().uuidString,
+                        preferredAudioLanguage: preferredLang
+                    )
+                    guard myGen == self.streamGeneration,
+                          !Task.isCancelled,
+                          self.uiMode == .playing,
+                          self.isAirPlayActive
+                    else {
+                        return
+                    }
+                    guard let lanHLSURL = proxy.proxyURL(for: hlsSession.playbackURL) else {
+                        throw AirPlayLANProxyError.invalidEngineURL
+                    }
+                    self.activeSession = hlsSession
+                    self.currentAirPlayHLSURL = lanHLSURL
+                    self.airPlayController.startCasting(hlsURL: lanHLSURL)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard myGen == self.streamGeneration, !Task.isCancelled, self.isAirPlayActive else {
+                        return
+                    }
+                    self.fallbackFromAirPlayToLocal(notice: "AirPlay failed — \(error.localizedDescription)")
+                }
+            }
+        } else {
+            guard isAirPlayActive else { return }
+            if uiMode == .playing {
+                fallbackFromAirPlayToLocal(notice: nil)
+            } else {
+                stopAirPlayCastingAndProxy(rearmStandby: false)
+            }
+        }
+    }
+
+    private func handleAirPlayPlaybackFailed() {
+        guard isAirPlayActive, uiMode == .playing else { return }
+        fallbackFromAirPlayToLocal(notice: "AirPlay failed — check Local Network / Firewall settings")
+    }
+
+    private func fallbackFromAirPlayToLocal(notice: String?) {
+        airPlayTransitionTask?.cancel()
+
+        let myGen = streamGeneration
+        let oldSession = activeSession
+        let client = engineClient
+        let fallbackSource = activeSource
+
+        airPlayTransitionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.streamGeneration == myGen {
+                    self.airPlayTransitionTask = nil
+                }
+            }
+
+            let mpvSource: AceStreamSource?
+            if let oldSession, !oldSession.infohash.isEmpty {
+                mpvSource = .infohash(oldSession.infohash)
+            } else {
+                mpvSource = fallbackSource
+            }
+
+            // Open the replacement /ace/getstream pid BEFORE stopping proxy/HLS so the engine transfers the hot P2P swarm.
+            if let client, let mpvSource {
+                do {
+                    let mpvSession = try await client.startStream(source: mpvSource, pid: UUID().uuidString)
+                    guard myGen == self.streamGeneration, !Task.isCancelled, self.uiMode == .playing else {
+                        return
+                    }
+                    self.activeSession = mpvSession
+                    self.stopAirPlayCastingAndProxy(rearmStandby: true, cancelTransitionTask: false)
+                    self.player.setOptions(
+                        deinterlaceMode: self.settings.deinterlaceMode,
+                        audioLang: self.settings.defaultAudioLang,
+                        aspectRatio: self.playbackSnapshot.aspectRatio
+                    )
+                    self.player.load(url: mpvSession.playbackURL)
+                    if let notice {
+                        self.showTransientNotice(notice)
+                    }
+                    return
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard myGen == self.streamGeneration, !Task.isCancelled else { return }
+                    self.stopAirPlayCastingAndProxy(rearmStandby: false, cancelTransitionTask: false)
+                    if let notice {
+                        self.showTransientNotice(notice)
+                    }
+                    self.retryCurrentStream(resetVMRecovery: false, resetReconnectBudget: false, showWindow: false)
+                    return
+                }
+            }
+
+            self.stopAirPlayCastingAndProxy(rearmStandby: false, cancelTransitionTask: false)
+            if let notice {
+                self.showTransientNotice(notice)
+            }
+        }
+    }
+
+    private func reloadAirPlayStream() {
+        guard isAirPlayActive, uiMode == .playing else { return }
+        if let hlsURL = currentAirPlayHLSURL {
+            airPlayController.startCasting(hlsURL: hlsURL)
+        } else if let session = activeSession {
+            reloadActivePlayback(session: session)
+        }
+    }
+
+    private func reloadActivePlayback(session: AceStreamSession) {
+        if isAirPlayActive || airPlayController.isExternalPlaybackActive {
+            if let baseURL = engineBaseURL,
+               let proxy = try? ensureAirPlayProxy(engineBaseURL: baseURL),
+               let lanHLSURL = proxy.proxyURL(for: session.playbackURL) {
+                currentAirPlayHLSURL = lanHLSURL
+                airPlayController.startCasting(hlsURL: lanHLSURL)
+            } else {
+                fallbackFromAirPlayToLocal(notice: "AirPlay failed — check Local Network / Firewall settings")
+            }
+        } else {
+            player.load(url: session.playbackURL)
+        }
+    }
+
     // MARK: - Playback Controls
 
     public func togglePlayPause() {
         guard uiMode == .playing else { return }
-        player.setPaused(!playbackSnapshot.isPaused)
+        if isAirPlayActive {
+            airPlayController.setPaused(!playbackSnapshot.isPaused)
+        } else {
+            player.setPaused(!playbackSnapshot.isPaused)
+        }
     }
 
     public func seekBack10s() {
         guard uiMode == .playing else { return }
-        player.seek(relativeSeconds: -10)
+        if isAirPlayActive {
+            airPlayController.seek(relativeSeconds: -10)
+        } else {
+            player.seek(relativeSeconds: -10)
+        }
     }
 
     public func snapToLive() {
         guard uiMode == .playing, let session = activeSession else { return }
-        // P2-8: Reload playbackURL directly for guaranteed live edge instead of seeking +600s.
-        player.load(url: session.playbackURL)
-        if playbackSnapshot.isPaused {
-            player.setPaused(false)
+        if isAirPlayActive {
+            airPlayController.snapToLive()
+        } else {
+            // P2-8: Reload playbackURL directly for guaranteed live edge instead of seeking +600s.
+            player.load(url: session.playbackURL)
+            if playbackSnapshot.isPaused {
+                player.setPaused(false)
+            }
         }
     }
 
     public func setVolume(_ volume: Double) {
         let clamped = max(0, min(100, volume))
-        player.setVolume(clamped, muted: clamped == 0 ? true : playbackSnapshot.isMuted)
+        let muted = clamped == 0 ? true : playbackSnapshot.isMuted
+        airPlayController.setVolume(clamped, muted: muted)
+        if isAirPlayActive {
+            updateAirPlaySnapshot(volume: clamped, isMuted: muted)
+        } else {
+            player.setVolume(clamped, muted: muted)
+        }
     }
 
     public func toggleMute() {
-        player.setVolume(playbackSnapshot.volume, muted: !playbackSnapshot.isMuted)
+        let muted = !playbackSnapshot.isMuted
+        airPlayController.setVolume(playbackSnapshot.volume, muted: muted)
+        if isAirPlayActive {
+            updateAirPlaySnapshot(isMuted: muted)
+        } else {
+            player.setVolume(playbackSnapshot.volume, muted: muted)
+        }
     }
 
     public func selectAudioTrack(id: Int?) {
@@ -1469,6 +1797,8 @@ public final class PlayerCoordinator {
         engineBootTask = nil
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
+
+        stopAirPlayCastingAndProxy(rearmStandby: false)
 
         let sessionToStop = activeSession
         let clientToStop = engineClient

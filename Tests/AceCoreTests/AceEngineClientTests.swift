@@ -543,6 +543,104 @@ struct AceEngineClientTests {
             #expect(stats.isLive == testCase.expected)
         }
     }
+
+    @Test("Normalizes ISO 639-1 codes to ISO 639-2 and passes 3-letter codes through")
+    func normalizesAudioLanguageToISO639_2() {
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("en") == "eng")
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("vi") == "vie")
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("es") == "spa")
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("fr") == "fra")
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("de") == "deu")
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("ja") == "jpn")
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("EN-US") == "eng")
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("eng") == "eng")
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("ger") == "ger")
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("und") == nil)
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("UND") == nil)
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("") == nil)
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2("   ") == nil)
+        #expect(AceEngineClient.normalizeAudioLanguageToISO639_2(nil) == nil)
+    }
+
+    @Test("startHLSStream builds /ace/manifest.m3u8 queries for infohash and POSTs local .acelive files")
+    func startHLSStreamBuildsManifestRequests() async throws {
+        let captured = LockedBox<[URLRequest]>([])
+        let hlsJSON = #"""
+        {
+          "response": {
+            "playback_url": "http://127.0.0.1:6878/ace/r/0123456789abcdef0123456789abcdef01234567/3ef2e4f065e9dc31350ea0ebbf4f2f11.m3u8",
+            "stat_url": "http://127.0.0.1:6878/ace/stat/0123456789abcdef0123456789abcdef01234567/3ef2e4f065e9dc31350ea0ebbf4f2f11",
+            "command_url": "http://127.0.0.1:6878/ace/cmd/0123456789abcdef0123456789abcdef01234567/3ef2e4f065e9dc31350ea0ebbf4f2f11",
+            "infohash": "0123456789abcdef0123456789abcdef01234567",
+            "playback_session_id": "hls-sess-1",
+            "is_live": 1
+          },
+          "error": null
+        }
+        """#
+
+        let baseURL = URL(string: "http://127.0.0.1:50081")!
+        let client = AceEngineClient(baseURL: baseURL) { request in
+            captured.mutate { $0.append(request) }
+            return (Data(hlsJSON.utf8), Self.makeHTTPResponse(url: request.url!))
+        }
+
+        // 1. .infohash with 2-letter ISO 639-1 language -> mapped to 3-letter ISO 639-2
+        let hash = "0123456789abcdef0123456789abcdef01234567"
+        let infohashSession = try await client.startHLSStream(
+            source: .infohash(hash),
+            pid: "hls-pid-1",
+            preferredAudioLanguage: "en"
+        )
+        #expect(infohashSession.playbackURL.absoluteString == "http://127.0.0.1:50081/ace/r/\(hash)/3ef2e4f065e9dc31350ea0ebbf4f2f11.m3u8")
+        #expect(infohashSession.infohash == hash)
+        #expect(infohashSession.isLive == true)
+
+        // 2. .infohash with "und" omits preferred_audio_language
+        _ = try await client.startHLSStream(
+            source: .infohash(hash),
+            pid: "hls-pid-2",
+            preferredAudioLanguage: "und"
+        )
+
+        // 3. .localFile (.acelive) POSTs bytes to /ace/manifest.m3u8
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hls-test-\(UUID().uuidString).acelive")
+        let payload = Data([0x64, 0x34, 0x3A, 0x69, 0x6E, 0x66, 0x6F, 0x65])
+        try payload.write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        _ = try await client.startHLSStream(
+            source: .localFile(tempFile),
+            pid: "hls-pid-3",
+            preferredAudioLanguage: "vi"
+        )
+
+        let requests = captured.get()
+        #expect(requests.count == 3)
+
+        let req1 = requests[0]
+        #expect(req1.httpMethod == "GET")
+        let url1 = try #require(req1.url)
+        #expect(url1.path == "/ace/manifest.m3u8")
+        let query1 = try #require(URLComponents(url: url1, resolvingAgainstBaseURL: false)?.percentEncodedQuery)
+        #expect(query1 == "infohash=\(hash)&transcode_audio=1&preferred_audio_language=eng&format=json&pid=hls-pid-1")
+
+        let req2 = requests[1]
+        #expect(req2.httpMethod == "GET")
+        let url2 = try #require(req2.url)
+        let query2 = try #require(URLComponents(url: url2, resolvingAgainstBaseURL: false)?.percentEncodedQuery)
+        #expect(query2 == "infohash=\(hash)&transcode_audio=1&format=json&pid=hls-pid-2")
+
+        let req3 = requests[2]
+        #expect(req3.httpMethod == "POST")
+        let url3 = try #require(req3.url)
+        #expect(url3.path == "/ace/manifest.m3u8")
+        #expect(req3.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
+        #expect(req3.httpBody == payload)
+        let query3 = try #require(URLComponents(url: url3, resolvingAgainstBaseURL: false)?.percentEncodedQuery)
+        #expect(query3 == "transcode_audio=1&preferred_audio_language=vie&format=json&pid=hls-pid-3")
+    }
 }
 
 private final class LockedBox<Value>: @unchecked Sendable {

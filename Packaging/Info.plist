@@ -30,6 +30,8 @@
     <false/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>AcePlay uses your local network to stream live video to AirPlay devices such as Apple TV.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSAppTransportSecurity</key>

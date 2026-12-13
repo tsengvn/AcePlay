@@ -1,5 +1,6 @@
 import AceCore
 import AcePlayer
+import AVKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -16,6 +17,8 @@ struct PlayerRootView: View {
             || coordinator.isTrackPopoverOpen
             || coordinator.isPalettePresented
             || coordinator.isSettingsPresented
+            || coordinator.isRoutePickerPresented
+            || coordinator.isAirPlayActive
     }
 
     private var effectiveHUDVisible: Bool {
@@ -30,7 +33,13 @@ struct PlayerRootView: View {
 
             MPVVideoRepresentable(hostView: coordinator.hostView)
                 .ignoresSafeArea()
-                .opacity(coordinator.uiMode == .playing ? 1 : 0.01)
+                .opacity(coordinator.uiMode == .playing && !coordinator.isAirPlayActive ? 1 : 0.01)
+
+            if coordinator.uiMode == .playing && coordinator.isAirPlayActive {
+                airPlayActiveOverlay
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
 
             // Main vertical HUD & state layout
             VStack(spacing: 0) {
@@ -144,6 +153,22 @@ struct PlayerRootView: View {
         }
         .onChange(of: coordinator.isTrackPopoverOpen) { _, open in
             if open {
+                hudHideTask?.cancel()
+                isHUDVisible = true
+            } else {
+                scheduleHUDHide()
+            }
+        }
+        .onChange(of: coordinator.isRoutePickerPresented) { _, presented in
+            if presented {
+                hudHideTask?.cancel()
+                isHUDVisible = true
+            } else {
+                scheduleHUDHide()
+            }
+        }
+        .onChange(of: coordinator.isAirPlayActive) { _, active in
+            if active {
                 hudHideTask?.cancel()
                 isHUDVisible = true
             } else {
@@ -271,6 +296,24 @@ struct PlayerRootView: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
 
+                    if coordinator.isAirPlayActive {
+                        HStack(spacing: 4) {
+                            Image(systemName: "airplayvideo")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("AirPlay")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(Color(red: 147 / 255, green: 197 / 255, blue: 253 / 255))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.blue.opacity(0.28))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(Color.blue.opacity(0.55), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+
                     if let codecBadge = coordinator.videoCodecBadgeText {
                         Text(codecBadge)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
@@ -391,6 +434,30 @@ struct PlayerRootView: View {
                         }
                         .help("Cycle aspect ratio (auto / 16:9 / 4:3)")
 
+                        AirPlayRoutePickerButton(
+                            player: coordinator.airPlayController.avPlayer,
+                            onPresentationChanged: { presented in
+                                coordinator.isRoutePickerPresented = presented
+                            }
+                        )
+                        .frame(width: 28, height: 26)
+                        .background(
+                            coordinator.isAirPlayActive || coordinator.isRoutePickerPresented
+                                ? Color.blue.opacity(0.32)
+                                : Color.white.opacity(0.08)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(
+                                    coordinator.isAirPlayActive || coordinator.isRoutePickerPresented
+                                        ? Color.blue.opacity(0.6)
+                                        : Color.clear,
+                                    lineWidth: 1
+                                )
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .help("AirPlay")
+
                         hudActionButton(
                             systemImage: "arrow.up.left.and.arrow.down.right"
                         ) {
@@ -496,6 +563,35 @@ struct PlayerRootView: View {
             .foregroundStyle(.white)
         }
         .buttonStyle(.plain)
+    }
+
+    private var airPlayActiveOverlay: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "airplayvideo")
+                .font(.system(size: 40, weight: .light))
+                .foregroundStyle(Color(red: 147 / 255, green: 197 / 255, blue: 253 / 255))
+            Text("AirPlay Active")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(.white)
+            if !coordinator.activeChannelTitle.isEmpty {
+                Text(coordinator.activeChannelTitle)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.78))
+                    .lineLimit(1)
+            }
+            Text("Video is playing on your AirPlay display")
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.55))
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 22)
+        .background(.ultraThinMaterial)
+        .background(Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.72))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
     private var bufferingOverlayPill: some View {
@@ -735,5 +831,57 @@ private struct TrackPopoverView: View {
             parts.append(codec.uppercased())
         }
         return parts.isEmpty ? "Track \(track.id)" : parts.joined(separator: " · ")
+    }
+}
+
+// MARK: - AirPlay Route Picker Button
+
+private struct AirPlayRoutePickerButton: NSViewRepresentable {
+    let player: AVPlayer
+    let onPresentationChanged: @MainActor (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPresentationChanged: onPresentationChanged)
+    }
+
+    func makeNSView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.player = player
+        picker.delegate = context.coordinator
+        picker.isRoutePickerButtonBordered = false
+        picker.setRoutePickerButtonColor(.white, for: .normal)
+        picker.setRoutePickerButtonColor(.white, for: .normalHighlighted)
+        picker.setRoutePickerButtonColor(.systemBlue, for: .active)
+        picker.setRoutePickerButtonColor(.systemBlue, for: .activeHighlighted)
+        return picker
+    }
+
+    func updateNSView(_ nsView: AVRoutePickerView, context: Context) {
+        if nsView.player !== player {
+            nsView.player = player
+        }
+        context.coordinator.onPresentationChanged = onPresentationChanged
+    }
+
+    final class Coordinator: NSObject, AVRoutePickerViewDelegate {
+        var onPresentationChanged: @MainActor (Bool) -> Void
+
+        init(onPresentationChanged: @MainActor @escaping (Bool) -> Void) {
+            self.onPresentationChanged = onPresentationChanged
+        }
+
+        func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+            let callback = onPresentationChanged
+            Task { @MainActor in
+                callback(true)
+            }
+        }
+
+        func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+            let callback = onPresentationChanged
+            Task { @MainActor in
+                callback(false)
+            }
+        }
     }
 }

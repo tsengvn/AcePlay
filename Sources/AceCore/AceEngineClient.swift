@@ -46,6 +46,101 @@ public final class AceEngineClient: Sendable {
     }
 
     public func startStream(source: AceStreamSource, pid: String) async throws -> AceStreamSession {
+        try await startSession(
+            path: "/ace/getstream",
+            extraQueryItems: [],
+            source: source,
+            pid: pid
+        )
+    }
+
+    public func startHLSStream(
+        source: AceStreamSource,
+        pid: String,
+        preferredAudioLanguage: String? = nil
+    ) async throws -> AceStreamSession {
+        var extraQueryItems = [URLQueryItem(name: "transcode_audio", value: "1")]
+        if let normalizedLang = Self.normalizeAudioLanguageToISO639_2(preferredAudioLanguage) {
+            extraQueryItems.append(URLQueryItem(name: "preferred_audio_language", value: normalizedLang))
+        }
+        return try await startSession(
+            path: "/ace/manifest.m3u8",
+            extraQueryItems: extraQueryItems,
+            source: source,
+            pid: pid
+        )
+    }
+
+    public func startStream(
+        transportFileData: Data,
+        filename: String,
+        pid: String
+    ) async throws -> AceStreamSession {
+        try await startSession(
+            path: "/ace/getstream",
+            extraQueryItems: [],
+            transportFileData: transportFileData,
+            pid: pid
+        )
+    }
+
+    /// Maps ISO 639-1 (2-letter) codes to 3-letter ISO 639-2 tags expected by pysegmenter.so.
+    public static func normalizeAudioLanguageToISO639_2(_ rawCode: String?) -> String? {
+        guard let rawCode else { return nil }
+        let trimmed = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+
+        let primary = trimmed.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? trimmed
+        guard !primary.isEmpty, primary != "und", primary != "auto", primary != "none" else {
+            return nil
+        }
+
+        if let mapped = iso639_1ToISO639_2[primary] {
+            return mapped
+        }
+        if primary.count == 3, primary.allSatisfy({ $0 >= "a" && $0 <= "z" }) {
+            return primary
+        }
+        return nil
+    }
+
+    private static let iso639_1ToISO639_2: [String: String] = [
+        "ar": "ara",
+        "cs": "ces",
+        "da": "dan",
+        "de": "deu",
+        "el": "ell",
+        "en": "eng",
+        "es": "spa",
+        "fi": "fin",
+        "fr": "fra",
+        "he": "heb",
+        "hi": "hin",
+        "hu": "hun",
+        "id": "ind",
+        "it": "ita",
+        "ja": "jpn",
+        "ko": "kor",
+        "nl": "nld",
+        "no": "nor",
+        "pl": "pol",
+        "pt": "por",
+        "ro": "ron",
+        "ru": "rus",
+        "sv": "swe",
+        "th": "tha",
+        "tr": "tur",
+        "uk": "ukr",
+        "vi": "vie",
+        "zh": "zho",
+    ]
+
+    private func startSession(
+        path: String,
+        extraQueryItems: [URLQueryItem],
+        source: AceStreamSource,
+        pid: String
+    ) async throws -> AceStreamSession {
         let queryParam: String
         switch source {
         case .contentID(let id):
@@ -65,17 +160,22 @@ public final class AceEngineClient: Sendable {
                     "Failed to read local transport file '\(fileURL.lastPathComponent)': \(error.localizedDescription)"
                 )
             }
-            return try await startStream(
+            return try await startSession(
+                path: path,
+                extraQueryItems: extraQueryItems,
                 transportFileData: data,
-                filename: fileURL.lastPathComponent,
                 pid: pid
             )
         }
 
-        let encodedPID = AceLinkParser.percentEncodeQueryValue(pid)
+        var parts = [queryParam]
+        parts.append(contentsOf: Self.encodeQueryItems(extraQueryItems))
+        parts.append("format=json")
+        parts.append("pid=\(AceLinkParser.percentEncodeQueryValue(pid))")
+
         let url = try makeEndpointURL(
-            path: "/ace/getstream",
-            percentEncodedQuery: "\(queryParam)&format=json&pid=\(encodedPID)"
+            path: path,
+            percentEncodedQuery: parts.joined(separator: "&")
         )
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -84,15 +184,19 @@ public final class AceEngineClient: Sendable {
         return try decodeStreamSession(from: data)
     }
 
-    public func startStream(
+    private func startSession(
+        path: String,
+        extraQueryItems: [URLQueryItem],
         transportFileData: Data,
-        filename: String,
         pid: String
     ) async throws -> AceStreamSession {
-        let encodedPID = AceLinkParser.percentEncodeQueryValue(pid)
+        var parts = Self.encodeQueryItems(extraQueryItems)
+        parts.append("format=json")
+        parts.append("pid=\(AceLinkParser.percentEncodeQueryValue(pid))")
+
         let url = try makeEndpointURL(
-            path: "/ace/getstream",
-            percentEncodedQuery: "format=json&pid=\(encodedPID)"
+            path: path,
+            percentEncodedQuery: parts.joined(separator: "&")
         )
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -101,6 +205,16 @@ public final class AceEngineClient: Sendable {
 
         let data = try await performRequest(request)
         return try decodeStreamSession(from: data)
+    }
+
+    private static func encodeQueryItems(_ items: [URLQueryItem]) -> [String] {
+        items.map { item in
+            let name = AceLinkParser.percentEncodeQueryValue(item.name)
+            if let value = item.value {
+                return "\(name)=\(AceLinkParser.percentEncodeQueryValue(value))"
+            }
+            return name
+        }
     }
 
     public func fetchStats(statURL: URL) async throws -> AceStreamStats {
