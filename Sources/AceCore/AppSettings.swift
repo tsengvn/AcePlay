@@ -51,17 +51,51 @@ public enum UploadCapPreset: String, Codable, Sendable, Equatable, CaseIterable 
     }
 }
 
+public enum DeinterlaceMode: String, Codable, CaseIterable, Sendable {
+    case off
+    case auto
+    case force
+
+    public var mpvOptionValue: String {
+        switch self {
+        case .off:
+            return "no"
+        case .auto:
+            return "auto"
+        case .force:
+            return "yes"
+        }
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .off:
+            return "Off"
+        case .auto:
+            return "Auto"
+        case .force:
+            return "Force"
+        }
+    }
+}
+
 public struct AppSettings: Codable, Sendable, Equatable {
     public var engineMode: EngineMode
     public var autoStartVM: Bool
-    public var deinterlace: Bool
+    public var deinterlaceMode: DeinterlaceMode
     public var defaultAudioLang: String
     public var uploadCap: UploadCapPreset
+
+    public var deinterlace: Bool {
+        get { deinterlaceMode != .off }
+        set { deinterlaceMode = newValue ? .auto : .off }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case engineMode
         case autoStartVM
         case deinterlace
+        case deinterlaceMode
         case defaultAudioLang
         case uploadCap
     }
@@ -69,24 +103,55 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public init(
         engineMode: EngineMode = .bundledVM,
         autoStartVM: Bool = true,
-        deinterlace: Bool = true,
+        deinterlaceMode: DeinterlaceMode = .auto,
         defaultAudioLang: String = "en",
         uploadCap: UploadCapPreset = .unlimited
     ) {
         self.engineMode = engineMode
         self.autoStartVM = autoStartVM
-        self.deinterlace = deinterlace
+        self.deinterlaceMode = deinterlaceMode
         self.defaultAudioLang = defaultAudioLang
         self.uploadCap = uploadCap
+    }
+
+    public init(
+        engineMode: EngineMode = .bundledVM,
+        autoStartVM: Bool = true,
+        deinterlace: Bool,
+        defaultAudioLang: String = "en",
+        uploadCap: UploadCapPreset = .unlimited
+    ) {
+        self.init(
+            engineMode: engineMode,
+            autoStartVM: autoStartVM,
+            deinterlaceMode: deinterlace ? .auto : .off,
+            defaultAudioLang: defaultAudioLang,
+            uploadCap: uploadCap
+        )
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.engineMode = try container.decode(EngineMode.self, forKey: .engineMode)
         self.autoStartVM = try container.decode(Bool.self, forKey: .autoStartVM)
-        self.deinterlace = try container.decode(Bool.self, forKey: .deinterlace)
+        if let mode = try? container.decode(DeinterlaceMode.self, forKey: .deinterlaceMode) {
+            self.deinterlaceMode = mode
+        } else if let legacy = try? container.decode(Bool.self, forKey: .deinterlace) {
+            self.deinterlaceMode = legacy ? .auto : .off
+        } else {
+            self.deinterlaceMode = .auto
+        }
         self.defaultAudioLang = try container.decode(String.self, forKey: .defaultAudioLang)
         self.uploadCap = (try? container.decodeIfPresent(UploadCapPreset.self, forKey: .uploadCap)) ?? .unlimited
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(engineMode, forKey: .engineMode)
+        try container.encode(autoStartVM, forKey: .autoStartVM)
+        try container.encode(deinterlaceMode, forKey: .deinterlaceMode)
+        try container.encode(defaultAudioLang, forKey: .defaultAudioLang)
+        try container.encode(uploadCap, forKey: .uploadCap)
     }
 
     public static func load(from fileURL: URL? = nil) -> AppSettings {

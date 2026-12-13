@@ -87,6 +87,7 @@ public struct AceStreamStats: Sendable, Equatable, Codable {
     public let downloadedBytes: Int64
     public let uploadedBytes: Int64
     public let progress: Int
+    public var isLive: Bool?
 
     public init(
         status: AceStreamStatus,
@@ -95,7 +96,8 @@ public struct AceStreamStats: Sendable, Equatable, Codable {
         speedUpKBps: Int,
         downloadedBytes: Int64,
         uploadedBytes: Int64,
-        progress: Int
+        progress: Int,
+        isLive: Bool? = nil
     ) {
         self.status = status
         self.peers = peers
@@ -104,6 +106,7 @@ public struct AceStreamStats: Sendable, Equatable, Codable {
         self.downloadedBytes = downloadedBytes
         self.uploadedBytes = uploadedBytes
         self.progress = progress
+        self.isLive = isLive
     }
 }
 

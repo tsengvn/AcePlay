@@ -11,7 +11,7 @@ struct SettingsView: View {
     @State private var remotePortText: String = "6878"
     @State private var remoteValidationError: String?
     @State private var autoStartVM: Bool = true
-    @State private var deinterlace: Bool = true
+    @State private var deinterlaceMode: DeinterlaceMode = .auto
     @State private var defaultAudioLang: String = "en"
     @State private var vlcInstalled: Bool = false
 
@@ -250,16 +250,20 @@ struct SettingsView: View {
             prefInfoRow(label: "Playback Backend", value: "Embedded libmpv (MPVKit)")
             prefInfoRow(label: "Hardware Decode", value: "VideoToolbox")
 
-            prefRow(label: "Deinterlace (1080i feeds)") {
-                Toggle("", isOn: $deinterlace)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .onChange(of: deinterlace) { _, newValue in
-                        var updated = coordinator.settings
-                        updated.deinterlace = newValue
-                        coordinator.saveSettings(updated, restartEngineIfModeChanged: false)
+            prefRow(label: "Deinterlace") {
+                Picker("Deinterlace", selection: $deinterlaceMode) {
+                    ForEach(DeinterlaceMode.allCases, id: \.self) { mode in
+                        Text(mode.displayTitle).tag(mode)
                     }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 180)
+                .onChange(of: deinterlaceMode) { _, newValue in
+                    var updated = coordinator.settings
+                    updated.deinterlaceMode = newValue
+                    coordinator.saveSettings(updated, restartEngineIfModeChanged: false)
+                }
             }
 
             prefRow(label: "Default Audio Language") {
@@ -314,7 +318,7 @@ struct SettingsView: View {
 
     private func loadFromCoordinator() {
         autoStartVM = coordinator.settings.autoStartVM
-        deinterlace = coordinator.settings.deinterlace
+        deinterlaceMode = coordinator.settings.deinterlaceMode
         defaultAudioLang = coordinator.settings.defaultAudioLang
         switch coordinator.settings.engineMode {
         case .bundledVM:
@@ -348,7 +352,7 @@ struct SettingsView: View {
     private func savePlaybackAndClose() {
         var updated = coordinator.settings
         updated.autoStartVM = autoStartVM
-        updated.deinterlace = deinterlace
+        updated.deinterlaceMode = deinterlaceMode
         updated.defaultAudioLang = defaultAudioLang
         coordinator.saveSettings(updated, restartEngineIfModeChanged: false)
         coordinator.isSettingsPresented = false

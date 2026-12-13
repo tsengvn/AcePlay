@@ -64,8 +64,8 @@ public final class PlayerCoordinator {
 
     private enum ReconnectTrigger {
         case playbackError(String)
-        case liveEndOfFile
-        case staleSession
+        case endOfFile
+        case postStartStaleSession
         case postStartPollFailures(Error)
     }
 
@@ -168,10 +168,12 @@ public final class PlayerCoordinator {
                 guard let self else { return }
                 self.playbackSnapshot = snapshot
                 if self.uiMode == .playing {
-                    self.reconnectBudget.recordPlaybackHealth(
-                        isHealthy: snapshot.isPlaying && !snapshot.isBuffering,
-                        now: Self.monotonicNow()
-                    )
+                    if self.reconnectBudget.recordPlaybackHealth(
+                        isPlaying: snapshot.isPlaying,
+                        isBuffering: snapshot.isBuffering
+                    ) {
+                        self.didAttemptVMRecoveryForCurrentStream = false
+                    }
                 }
             }
         }
@@ -179,7 +181,7 @@ public final class PlayerCoordinator {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.uiMode == .playing {
-                    self.scheduleBoundedReconnect(trigger: .playbackError(message))
+                    self.scheduleBoundedReconnect(.playbackError(message))
                 } else {
                     self.showTransientNotice(message)
                 }
@@ -188,38 +190,42 @@ public final class PlayerCoordinator {
         player.onEndOfFile = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                guard self.uiMode == .playing, let session = self.activeSession else { return }
-                if session.isLive {
-                    self.scheduleBoundedReconnect(trigger: .liveEndOfFile)
-                } else {
-                    // VOD EOF ends playback cleanly without reconnecting (F1).
+                guard self.uiMode == .playing, self.activeSession != nil else { return }
+                if !self.isCurrentStreamLive && self.playbackSnapshot.duration > 0 {
+                    // Treat EOF as finished VOD only when both stats and mpv confirm finite VOD.
                     self.teardownActiveStreamSession()
                     self.uiMode = .empty
                     self.showTransientNotice("Playback finished")
+                } else {
+                    self.scheduleBoundedReconnect(.endOfFile)
                 }
             }
         }
     }
 
-    private func scheduleBoundedReconnect(trigger: ReconnectTrigger) {
-        guard uiMode == .playing, activeSession != nil else { return }
+    private func scheduleBoundedReconnect(_ trigger: ReconnectTrigger) {
+        switch trigger {
+        case .postStartStaleSession:
+            guard (uiMode == .playing || uiMode == .booting), activeSource != nil else { return }
+        case .playbackError, .endOfFile, .postStartPollFailures:
+            guard uiMode == .playing, activeSession != nil else { return }
+        }
 
         // Coalesce concurrent triggers for the same generation while a reconnect attempt is already in flight.
         guard reconnectTask == nil else { return }
 
-        let now = Self.monotonicNow()
-        guard let delay = reconnectBudget.consumeAttempt(now: now) else {
+        guard let delay = reconnectBudget.consumeAttempt() else {
             teardownActiveStreamSession()
             switch trigger {
             case .playbackError(let message):
                 presentError(title: "Playback Error", message: message, isRosetta: false)
-            case .liveEndOfFile:
+            case .endOfFile:
                 presentError(
                     title: "Stream Disconnected",
                     message: "The live stream ended repeatedly and could not reconnect.",
                     isRosetta: false
                 )
-            case .staleSession:
+            case .postStartStaleSession:
                 presentError(
                     title: "Stream Session Expired",
                     message: "The engine dropped the stream session repeatedly and could not recover.",
@@ -236,7 +242,7 @@ public final class PlayerCoordinator {
         }
 
         let myGen = streamGeneration
-        let attempt = reconnectBudget.recentAttemptCount
+        let attempt = reconnectBudget.attempts
         let maxAttempts = reconnectBudget.maxAttempts
         showTransientNotice("Stream interrupted — reconnecting (\(attempt)/\(maxAttempts))…")
 
@@ -257,15 +263,14 @@ public final class PlayerCoordinator {
 
             guard let self,
                   !Task.isCancelled,
-                  self.streamGeneration == myGen,
-                  self.uiMode == .playing,
-                  let session = self.activeSession
+                  self.streamGeneration == myGen
             else {
                 return
             }
 
             switch trigger {
-            case .playbackError, .liveEndOfFile:
+            case .playbackError, .endOfFile:
+                guard self.uiMode == .playing, let session = self.activeSession else { return }
                 guard let client = self.engineClient else {
                     self.player.load(url: session.playbackURL)
                     return
@@ -274,17 +279,22 @@ public final class PlayerCoordinator {
                     let stats = try await client.fetchStats(statURL: session.statURL)
                     guard !Task.isCancelled, self.streamGeneration == myGen, self.uiMode == .playing else { return }
                     self.currentStats = stats
+                    if let statsIsLive = stats.isLive {
+                        self.isCurrentStreamLive = statsIsLive
+                    }
                     self.player.load(url: session.playbackURL)
                 } catch AceEngineError.staleSession {
                     guard !Task.isCancelled, self.streamGeneration == myGen else { return }
-                    self.retryCurrentStream(resetVMRecovery: false, resetReconnectBudget: false)
+                    self.retryCurrentStream(resetVMRecovery: false, resetReconnectBudget: false, showWindow: false)
                 } catch let engineError as AceEngineError {
                     guard !Task.isCancelled, self.streamGeneration == myGen else { return }
-                    switch engineError {
-                    case .networkError, .httpStatus(502, _):
+                    if Self.isVMRecoverableError(engineError),
+                       self.settings.engineMode == .bundledVM,
+                       !self.didAttemptVMRecoveryForCurrentStream
+                    {
                         self.teardownActiveStreamSession()
                         self.handleStreamError(engineError)
-                    default:
+                    } else {
                         self.player.load(url: session.playbackURL)
                     }
                 } catch is CancellationError {
@@ -294,12 +304,22 @@ public final class PlayerCoordinator {
                     self.player.load(url: session.playbackURL)
                 }
 
-            case .staleSession:
-                self.retryCurrentStream(resetVMRecovery: false, resetReconnectBudget: false)
+            case .postStartStaleSession:
+                guard self.uiMode == .playing || self.uiMode == .booting else { return }
+                self.retryCurrentStream(resetVMRecovery: false, resetReconnectBudget: false, showWindow: false)
 
             case .postStartPollFailures(let error):
-                self.teardownActiveStreamSession()
-                self.handleStreamError(error)
+                guard self.uiMode == .playing, let session = self.activeSession else { return }
+                if self.settings.engineMode == .bundledVM,
+                   !self.didAttemptVMRecoveryForCurrentStream,
+                   let engineError = error as? AceEngineError,
+                   Self.isVMRecoverableError(engineError)
+                {
+                    self.teardownActiveStreamSession()
+                    self.handleStreamError(engineError)
+                } else {
+                    self.player.load(url: session.playbackURL)
+                }
             }
         }
     }
@@ -596,11 +616,15 @@ public final class PlayerCoordinator {
         }
     }
 
-    public func retryCurrentStream() {
-        retryCurrentStream(resetVMRecovery: true, resetReconnectBudget: true)
+    public func retryCurrentStream(showWindow: Bool = true) {
+        retryCurrentStream(resetVMRecovery: true, resetReconnectBudget: true, showWindow: showWindow)
     }
 
-    private func retryCurrentStream(resetVMRecovery: Bool, resetReconnectBudget: Bool = false) {
+    private func retryCurrentStream(
+        resetVMRecovery: Bool,
+        resetReconnectBudget: Bool = false,
+        showWindow: Bool = true
+    ) {
         guard let source = activeSource else {
             if !activeSourceString.isEmpty {
                 play(rawInput: activeSourceString, preferredTitle: activeChannelTitle.isEmpty ? nil : activeChannelTitle)
@@ -612,7 +636,8 @@ public final class PlayerCoordinator {
             rawInput: activeSourceString,
             title: activeChannelTitle.isEmpty ? Self.deriveTitle(for: source, rawInput: activeSourceString) : activeChannelTitle,
             resetVMRecovery: resetVMRecovery,
-            resetReconnectBudget: resetReconnectBudget
+            resetReconnectBudget: resetReconnectBudget,
+            showWindow: showWindow
         )
     }
 
@@ -653,9 +678,12 @@ public final class PlayerCoordinator {
         rawInput: String,
         title: String,
         resetVMRecovery: Bool = true,
-        resetReconnectBudget: Bool = true
+        resetReconnectBudget: Bool = true,
+        showWindow: Bool = true
     ) {
-        onRequestShowWindow?()
+        if showWindow {
+            onRequestShowWindow?()
+        }
 
         // 1. Increment generation, cancel prior tasks, clear stale playback
         streamGeneration &+= 1
@@ -764,10 +792,17 @@ public final class PlayerCoordinator {
 
                     consecutivePollFailures = 0
                     currentStats = stats
+                    if let statsIsLive = stats.isLive {
+                        isCurrentStreamLive = statsIsLive
+                    }
 
                     if hasStartedPlayback {
-                        let isHealthy = playbackSnapshot.isPlaying && !playbackSnapshot.isBuffering
-                        reconnectBudget.recordPlaybackHealth(isHealthy: isHealthy, now: Self.monotonicNow())
+                        if reconnectBudget.recordPlaybackHealth(
+                            isPlaying: playbackSnapshot.isPlaying,
+                            isBuffering: playbackSnapshot.isBuffering
+                        ) {
+                            didAttemptVMRecoveryForCurrentStream = false
+                        }
                         let cacheSecs = String(format: "%.2f", playbackSnapshot.demuxerCacheDuration)
                         Self.logger.debug(
                             "poll status=\(stats.status.rawValue, privacy: .public) peers=\(stats.peers) downKBps=\(stats.speedDownKBps) demuxerCacheDuration=\(cacheSecs, privacy: .public)s buffering=\(self.playbackSnapshot.isBuffering)"
@@ -802,7 +837,7 @@ public final class PlayerCoordinator {
 
                             // 6. Wait until stats.status == .dl BEFORE calling player.load!
                             player.setOptions(
-                                deinterlace: settings.deinterlace,
+                                deinterlaceMode: settings.deinterlaceMode,
                                 audioLang: settings.defaultAudioLang,
                                 aspectRatio: playbackSnapshot.aspectRatio
                             )
@@ -834,10 +869,9 @@ public final class PlayerCoordinator {
                     }
                 } catch AceEngineError.staleSession {
                     guard myGen == streamGeneration, !Task.isCancelled else { return }
-                    if hasStartedPlayback && uiMode == .playing {
-                        scheduleBoundedReconnect(trigger: .staleSession)
-                    }
-                    return
+                    consecutivePollFailures = 0
+                    scheduleBoundedReconnect(.postStartStaleSession)
+                    guard myGen == streamGeneration, !Task.isCancelled else { return }
                 } catch is CancellationError {
                     return
                 } catch {
@@ -847,8 +881,9 @@ public final class PlayerCoordinator {
                         throw error
                     }
                     if hasStartedPlayback && consecutivePollFailures >= 3 {
-                        scheduleBoundedReconnect(trigger: .postStartPollFailures(error))
-                        return
+                        consecutivePollFailures = 0
+                        scheduleBoundedReconnect(.postStartPollFailures(error))
+                        guard myGen == streamGeneration, !Task.isCancelled else { return }
                     }
                 }
 
@@ -857,7 +892,8 @@ public final class PlayerCoordinator {
         } catch is CancellationError {
             return
         } catch AceEngineError.staleSession {
-            return
+            guard myGen == streamGeneration, !Task.isCancelled else { return }
+            scheduleBoundedReconnect(.postStartStaleSession)
         } catch {
             guard myGen == streamGeneration, !Task.isCancelled else { return }
             handleStreamError(error)
@@ -869,29 +905,21 @@ public final class PlayerCoordinator {
         if settings.engineMode == .bundledVM,
            !didAttemptVMRecoveryForCurrentStream,
            activeSource != nil,
-           let engineError = error as? AceEngineError
+           let engineError = error as? AceEngineError,
+           Self.isVMRecoverableError(engineError)
         {
-            let shouldRecover: Bool
-            switch engineError {
-            case .httpStatus(502, _), .networkError:
-                shouldRecover = true
-            default:
-                shouldRecover = false
-            }
-            if shouldRecover {
-                didAttemptVMRecoveryForCurrentStream = true
-                engineState = .stopped
-                engineClient = nil
-                engineBaseURL = nil
-                // Force the next ensureEngineRunning to stop the dead provider before rebooting.
-                activeUploadCap = nil
-                isEngineDNSDegraded = false
-                isUploadShapingFailed = false
-                pendingUploadCapRestart = false
-                showTransientNotice("Engine VM disconnected — rebooting automatically…")
-                retryCurrentStream(resetVMRecovery: false, resetReconnectBudget: false)
-                return
-            }
+            didAttemptVMRecoveryForCurrentStream = true
+            engineState = .stopped
+            engineClient = nil
+            engineBaseURL = nil
+            // Force the next ensureEngineRunning to stop the dead provider before rebooting.
+            activeUploadCap = nil
+            isEngineDNSDegraded = false
+            isUploadShapingFailed = false
+            pendingUploadCapRestart = false
+            showTransientNotice("Engine VM disconnected — rebooting automatically…")
+            retryCurrentStream(resetVMRecovery: false, resetReconnectBudget: false, showWindow: false)
+            return
         }
 
         if let providerError = error as? EngineProviderError {
@@ -1012,6 +1040,9 @@ public final class PlayerCoordinator {
             pendingUploadCapRestart = false
             engineState = .booting
             await oldProvider.stop()
+            if Task.isCancelled && stopEpoch == engineEpoch {
+                engineState = .stopped
+            }
             try Task.checkCancellation()
             guard stopEpoch == engineEpoch else {
                 throw CancellationError()
@@ -1154,7 +1185,7 @@ public final class PlayerCoordinator {
         return cwdDevVM
     }
 
-    public func restartEngine(retryStreamAfter: Bool = false) {
+    public func restartEngine(retryStreamAfter: Bool = false, showWindow: Bool = true) {
         let shouldRetry = retryStreamAfter && activeSource != nil
         streamGeneration &+= 1
         engineEpoch &+= 1
@@ -1203,7 +1234,7 @@ public final class PlayerCoordinator {
             guard self.engineEpoch == restartEpoch else { return }
             self.engineState = .stopped
             if shouldRetry {
-                self.retryCurrentStream()
+                self.retryCurrentStream(showWindow: showWindow)
             } else {
                 self.warmUpEngineIfNeeded()
             }
@@ -1226,7 +1257,7 @@ public final class PlayerCoordinator {
             } catch {
                 guard currentGen == self.streamGeneration, !Task.isCancelled else { return }
                 self.showTransientNotice("Engine unresponsive after wake — restarting…")
-                self.restartEngine(retryStreamAfter: self.activeSession != nil)
+                self.restartEngine(retryStreamAfter: self.activeSession != nil, showWindow: false)
                 return
             }
 
@@ -1240,6 +1271,9 @@ public final class PlayerCoordinator {
                 do {
                     let stats = try await client.fetchStats(statURL: session.statURL)
                     self.currentStats = stats
+                    if let statsIsLive = stats.isLive {
+                        self.isCurrentStreamLive = statsIsLive
+                    }
                     if stats.status == .dl && (stats.downloadedBytes > baselineBytes || stats.speedDownKBps > 0) {
                         return
                     }
@@ -1253,7 +1287,7 @@ public final class PlayerCoordinator {
 
             guard currentGen == self.streamGeneration, !Task.isCancelled else { return }
             self.showTransientNotice("Stream stalled after wake — recovering…")
-            self.retryCurrentStream()
+            self.retryCurrentStream(showWindow: false)
         }
     }
 
@@ -1326,7 +1360,7 @@ public final class PlayerCoordinator {
 
     public func setAspectRatio(_ ratio: String) {
         player.setOptions(
-            deinterlace: settings.deinterlace,
+            deinterlaceMode: settings.deinterlaceMode,
             audioLang: settings.defaultAudioLang,
             aspectRatio: ratio
         )
@@ -1353,7 +1387,7 @@ public final class PlayerCoordinator {
         }
 
         player.setOptions(
-            deinterlace: settings.deinterlace,
+            deinterlaceMode: settings.deinterlaceMode,
             audioLang: settings.defaultAudioLang,
             aspectRatio: playbackSnapshot.aspectRatio
         )
@@ -1489,8 +1523,13 @@ public final class PlayerCoordinator {
 
     // MARK: - Helpers
 
-    private static func monotonicNow() -> TimeInterval {
-        ProcessInfo.processInfo.systemUptime
+    private static func isVMRecoverableError(_ error: AceEngineError) -> Bool {
+        switch error {
+        case .httpStatus(502, _), .networkError:
+            return true
+        default:
+            return false
+        }
     }
 
     private func updateBootStep(index: Int, title: String? = nil, status: BootStepStatus, detail: String?) {

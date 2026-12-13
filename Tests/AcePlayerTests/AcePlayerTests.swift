@@ -529,9 +529,10 @@ private func makeTestController() -> MPVPlayerController {
 struct AcePlayerTests {
     @Test("MPVVideoHostView configures MPVOpenGLLayer and MPVPlayerController accepts all hardening options")
     func hostViewLayerAndHardeningOptions() async {
-        let (hasOpenGLLayer, isAsync, needsDisplayOnBounds, scale, failedOptions) = await MainActor.run {
+        let (hasOpenGLLayer, isAsync, needsDisplayOnBounds, scale, layerIsSRGB, standaloneIsSRGB, failedOptions) = await MainActor.run {
             let hostView = MPVVideoHostView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
             let layer = hostView.layer as? MPVOpenGLLayer
+            let standalone = MPVOpenGLLayer()
             let controller = MPVPlayerController(hostView: hostView)
             let failed = controller.failedOptions
             controller.shutdownSync(timeoutSeconds: 3.0)
@@ -540,6 +541,8 @@ struct AcePlayerTests {
                 layer?.isAsynchronous ?? true,
                 layer?.needsDisplayOnBoundsChange ?? false,
                 layer?.contentsScale ?? 0,
+                layer?.colorspace?.name == CGColorSpace.sRGB,
+                standalone.colorspace?.name == CGColorSpace.sRGB,
                 failed
             )
         }
@@ -548,6 +551,8 @@ struct AcePlayerTests {
         #expect(isAsync == false)
         #expect(needsDisplayOnBounds == true)
         #expect(scale > 0)
+        #expect(layerIsSRGB)
+        #expect(standaloneIsSRGB)
         #expect(failedOptions.isEmpty, "Unexpected mpv option failures: \(failedOptions)")
     }
 
@@ -934,40 +939,93 @@ struct AcePlayerTests {
         #expect(elapsed < .seconds(2), "Expected shutdownSync to interrupt blocked network read in < 2.0s, took \(elapsed)")
     }
 
-    @Test("ReconnectBudget enforces 1s/2s/4s backoff, 3-per-60s rolling window, and 30s healthy reset (F3)")
-    func reconnectBudgetBackoffWindowAndHealthyReset() {
+    @Test("DeinterlaceMode .auto and .force bob-deinterlace 25i sample.ts above 40fps while .off stays below 30fps")
+    func deinterlaceModeControlsBobOutputFramerate() async throws {
+        let server = try LoopbackHTTPFileServer(fileURL: try sampleFixtureURL())
+        defer { server.stop() }
+
+        let controller = await makeTestController()
+        defer { controller.shutdownSync(timeoutSeconds: 3.0) }
+        #expect(controller.failedOptions.isEmpty, "Unexpected mpv option failures: \(controller.failedOptions)")
+
+        let snapshotBox = SnapshotBox()
+        let errorBox = ErrorBox()
+        controller.onSnapshot = { snapshotBox.update($0) }
+        controller.onError = { errorBox.append($0) }
+
+        controller.setOptions(deinterlaceMode: .auto, audioLang: "en", aspectRatio: "auto")
+        controller.load(url: URL(string: "http://127.0.0.1:\(server.port)/sample.ts?mode=auto")!)
+        let autoDeinterlaced = await waitUntil(timeoutSeconds: 5.0) {
+            snapshotBox.latest.videoWidth > 0 && snapshotBox.latest.fps > 40
+        }
+        #expect(autoDeinterlaced, "Expected .auto fps > 40 on 25i sample.ts, got \(snapshotBox.latest.fps)")
+
+        controller.stop()
+        _ = await waitUntil(timeoutSeconds: 2.0) { !snapshotBox.latest.isPlaying }
+
+        controller.setOptions(deinterlaceMode: .force, audioLang: "en", aspectRatio: "auto")
+        controller.load(url: URL(string: "http://127.0.0.1:\(server.port)/sample.ts?mode=force")!)
+        let forceDeinterlaced = await waitUntil(timeoutSeconds: 5.0) {
+            snapshotBox.latest.videoWidth > 0 && snapshotBox.latest.fps > 40
+        }
+        #expect(forceDeinterlaced, "Expected .force fps > 40 on 25i sample.ts, got \(snapshotBox.latest.fps)")
+
+        controller.stop()
+        _ = await waitUntil(timeoutSeconds: 2.0) { !snapshotBox.latest.isPlaying }
+
+        controller.setOptions(deinterlaceMode: .off, audioLang: "en", aspectRatio: "auto")
+        controller.load(url: URL(string: "http://127.0.0.1:\(server.port)/sample.ts?mode=off")!)
+        let offFramerate = await waitUntil(timeoutSeconds: 5.0) {
+            snapshotBox.latest.videoWidth > 0 && snapshotBox.latest.fps > 0 && snapshotBox.latest.fps < 30
+        }
+        #expect(offFramerate, "Expected .off fps < 30 on 25i sample.ts, got \(snapshotBox.latest.fps)")
+        #expect(errorBox.errors.isEmpty, "Unexpected playback errors: \(errorBox.errors)")
+    }
+
+    @Test("ReconnectBudget enforces consecutive 1s/2s/4s attempts and 30s healthy playback reset")
+    func reconnectBudgetConsecutiveAttemptsAndHealthyReset() {
         var budget = ReconnectBudget()
+        let t0 = ContinuousClock.now
 
-        // Attempts 1, 2, 3 follow 1s -> 2s -> 4s backoff.
-        #expect(budget.consumeAttempt(now: 100.0) == 1.0)
-        #expect(budget.recentAttemptCount == 1)
-        #expect(budget.consumeAttempt(now: 105.0) == 2.0)
-        #expect(budget.recentAttemptCount == 2)
-        #expect(budget.consumeAttempt(now: 110.0) == 4.0)
-        #expect(budget.recentAttemptCount == 3)
+        // Attempt 1 -> 1s backoff; unhealthy / short healthy gaps >30s apart do not expire attempts.
+        #expect(budget.consumeAttempt() == 1.0)
+        #expect(budget.attempts == 1)
 
-        // 4th attempt within 60s rolling window is rejected.
-        #expect(budget.consumeAttempt(now: 159.0) == nil)
+        // Buffering interrupts healthy playback before 30s, so attempt count remains 1 even 45s later.
+        #expect(budget.recordPlaybackHealth(isPlaying: true, isBuffering: false, now: t0) == false)
+        #expect(budget.recordPlaybackHealth(isPlaying: true, isBuffering: false, now: t0.advanced(by: .seconds(20))) == false)
+        #expect(budget.recordPlaybackHealth(isPlaying: true, isBuffering: true, now: t0.advanced(by: .seconds(25))) == false)
+        #expect(budget.recordPlaybackHealth(isPlaying: true, isBuffering: false, now: t0.advanced(by: .seconds(45))) == false)
+        #expect(budget.consumeAttempt() == 2.0)
+        #expect(budget.attempts == 2)
 
-        // After 60s from the first attempt (100.0), that slot expires and a new attempt is allowed.
-        #expect(budget.consumeAttempt(now: 161.0) == 4.0)
-        #expect(budget.recentAttemptCount == 3)
+        // Another >60s gap without 30s continuous healthy playback still counts toward the consecutive cap.
+        #expect(budget.recordPlaybackHealth(isPlaying: false, isBuffering: false, now: t0.advanced(by: .seconds(110))) == false)
+        #expect(budget.consumeAttempt() == 4.0)
+        #expect(budget.attempts == 3)
+
+        // 4th consecutive attempt is rejected regardless of elapsed wall time.
+        #expect(budget.consumeAttempt() == nil)
+        #expect(budget.attempts == 3)
 
         // Interrupted healthy playback (< 30s) must NOT reset the budget.
-        budget.recordPlaybackHealth(isHealthy: true, now: 162.0)
-        budget.recordPlaybackHealth(isHealthy: true, now: 191.0) // 29s < 30s
-        budget.recordPlaybackHealth(isHealthy: false, now: 191.5)
-        #expect(budget.recentAttemptCount == 3)
+        let t1 = t0.advanced(by: .seconds(200))
+        #expect(budget.recordPlaybackHealth(isPlaying: true, isBuffering: false, now: t1) == false)
+        #expect(budget.recordPlaybackHealth(isPlaying: true, isBuffering: false, now: t1.advanced(by: .seconds(29))) == false)
+        #expect(budget.recordPlaybackHealth(isPlaying: true, isBuffering: true, now: t1.advanced(by: .seconds(29.5))) == false)
+        #expect(budget.attempts == 3)
 
-        // Sustained healthy playback >= 30s resets the budget back to 1s backoff.
-        budget.recordPlaybackHealth(isHealthy: true, now: 200.0)
-        budget.recordPlaybackHealth(isHealthy: true, now: 230.0)
-        #expect(budget.recentAttemptCount == 0)
-        #expect(budget.consumeAttempt(now: 231.0) == 1.0)
+        // Sustained continuous healthy playback >= 30s returns true and resets attempts to 0.
+        let t2 = t0.advanced(by: .seconds(250))
+        #expect(budget.recordPlaybackHealth(isPlaying: true, isBuffering: false, now: t2) == false)
+        #expect(budget.recordPlaybackHealth(isPlaying: true, isBuffering: false, now: t2.advanced(by: .seconds(30))) == true)
+        #expect(budget.attempts == 0)
+        #expect(budget.consumeAttempt() == 1.0)
+        #expect(budget.attempts == 1)
 
-        // Explicit reset (channel switch / VM restart) clears history immediately.
+        // Explicit reset clears attempts immediately.
         budget.reset()
-        #expect(budget.recentAttemptCount == 0)
-        #expect(budget.consumeAttempt(now: 232.0) == 1.0)
+        #expect(budget.attempts == 0)
+        #expect(budget.consumeAttempt() == 1.0)
     }
 }

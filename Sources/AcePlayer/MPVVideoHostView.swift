@@ -68,6 +68,7 @@ internal final class MPVOpenGLLayer: CAOpenGLLayer, @unchecked Sendable {
         self.needsDisplayOnBoundsChange = true
         self.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         self.backgroundColor = NSColor.black.cgColor
+        self.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         setupCGLContext()
     }
 
@@ -211,7 +212,7 @@ internal final class MPVOpenGLLayer: CAOpenGLLayer, @unchecked Sendable {
             fbo: fbo,
             w: width,
             h: height,
-            internal_format: 0
+            internal_format: GLint(GL_RGBA8)
         )
         var flipY: CInt = 1
 
@@ -471,12 +472,20 @@ public final class MPVVideoHostView: NSView {
 
     public override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        openGLLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        syncBackingScale()
     }
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        openGLLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        syncBackingScale()
+    }
+
+    private func syncBackingScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        if openGLLayer.contentsScale != scale {
+            openGLLayer.contentsScale = scale
+            openGLLayer.setNeedsDisplay()
+        }
     }
 
     public override func viewWillStartLiveResize() {

@@ -37,6 +37,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
         case trackList = 10
         case videoAspectOverride = 11
         case demuxerCacheDuration = 12
+        case duration = 13
 
         var mpvName: String {
             switch self {
@@ -52,6 +53,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             case .trackList: return "track-list"
             case .videoAspectOverride: return "video-aspect-override"
             case .demuxerCacheDuration: return "demuxer-cache-duration"
+            case .duration: return "duration"
             }
         }
 
@@ -59,7 +61,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             switch self {
             case .idleActive, .pause, .pausedForCache, .mute:
                 return MPV_FORMAT_FLAG
-            case .volume, .estimatedVFFps, .demuxerCacheDuration:
+            case .volume, .estimatedVFFps, .demuxerCacheDuration, .duration:
                 return MPV_FORMAT_DOUBLE
             case .width, .height:
                 return MPV_FORMAT_INT64
@@ -92,6 +94,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
         var isPaused: Bool = false
         var isBuffering: Bool = false
         var demuxerCacheDuration: Double = 0
+        var duration: Double = 0
         var volume: Double = 80
         var isMuted: Bool = false
         var videoWidth: Int = 0
@@ -116,7 +119,8 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
                 audioTracks: audioTracks,
                 subtitleTracks: subtitleTracks,
                 aspectRatio: aspectRatio,
-                demuxerCacheDuration: demuxerCacheDuration
+                demuxerCacheDuration: demuxerCacheDuration,
+                duration: duration
             )
         }
     }
@@ -169,6 +173,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
         let renderingOptions: [(String, String)] = [
             ("vo", "libmpv"),
             ("hwdec", "videotoolbox"),
+            ("target-prim", "bt.709"),
             ("deinterlace", "auto"),
             ("cache", "yes"),
             ("demuxer-max-bytes", "64MiB"),
@@ -328,8 +333,8 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
         }
     }
 
-    public func setOptions(deinterlace: Bool, audioLang: String, aspectRatio: String) {
-        let deinterlaceValue = deinterlace ? "auto" : "no"
+    public func setOptions(deinterlaceMode: DeinterlaceMode, audioLang: String, aspectRatio: String) {
+        let deinterlaceValue = deinterlaceMode.mpvOptionValue
         let trimmedAspect = aspectRatio.trimmingCharacters(in: .whitespacesAndNewlines)
         let aspectValue = (trimmedAspect.isEmpty || trimmedAspect.lowercased() == "auto") ? "-1" : trimmedAspect
 
@@ -339,6 +344,14 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             _ = mpv_set_property_string(mpv, "alang", audioLang)
             _ = mpv_set_property_string(mpv, "video-aspect-override", aspectValue)
         }
+    }
+
+    public func setOptions(deinterlace: Bool, audioLang: String, aspectRatio: String) {
+        setOptions(
+            deinterlaceMode: deinterlace ? .auto : .off,
+            audioLang: audioLang,
+            aspectRatio: aspectRatio
+        )
     }
 
     public func shutdownSync(timeoutSeconds: Double) {
@@ -436,6 +449,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
                 snapshotChanged = true
 
             case MPV_EVENT_END_FILE:
+                accumulator.isBuffering = false
                 if let data = event.data {
                     let endFile = data.assumingMemoryBound(to: mpv_event_end_file.self).pointee
                     switch endFile.reason {
@@ -493,6 +507,9 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
         case .pausedForCache:
             if propEvent.format == MPV_FORMAT_FLAG, let ptr = propEvent.data {
                 accumulator.isBuffering = ptr.assumingMemoryBound(to: CInt.self).pointee != 0
+                return true
+            } else if propEvent.format == MPV_FORMAT_NONE {
+                accumulator.isBuffering = false
                 return true
             }
 
@@ -577,7 +594,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             if propEvent.format == MPV_FORMAT_DOUBLE, let ptr = propEvent.data {
                 let raw = ptr.assumingMemoryBound(to: Double.self).pointee
                 let sanitized = raw.isFinite && raw >= 0 ? raw : 0
-                let changed = abs(accumulator.demuxerCacheDuration - sanitized) >= 0.1
+                let changed = abs(accumulator.demuxerCacheDuration - sanitized) >= 1.0
                     || (sanitized == 0 && accumulator.demuxerCacheDuration != 0)
                     || (sanitized > 0 && accumulator.demuxerCacheDuration == 0)
                 if changed {
@@ -586,6 +603,22 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
                 }
             } else if propEvent.format == MPV_FORMAT_NONE, accumulator.demuxerCacheDuration != 0 {
                 accumulator.demuxerCacheDuration = 0
+                return true
+            }
+
+        case .duration:
+            if propEvent.format == MPV_FORMAT_DOUBLE, let ptr = propEvent.data {
+                let raw = ptr.assumingMemoryBound(to: Double.self).pointee
+                let sanitized = raw.isFinite && raw > 0 ? raw : 0
+                if abs(accumulator.duration - sanitized) >= 0.5
+                    || (sanitized == 0 && accumulator.duration != 0)
+                    || (sanitized > 0 && accumulator.duration == 0)
+                {
+                    accumulator.duration = sanitized
+                    return true
+                }
+            } else if propEvent.format == MPV_FORMAT_NONE, accumulator.duration != 0 {
+                accumulator.duration = 0
                 return true
             }
         }

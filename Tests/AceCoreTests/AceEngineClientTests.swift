@@ -387,7 +387,8 @@ struct AceEngineClientTests {
             speedUpKBps: 0,
             downloadedBytes: 0,
             uploadedBytes: 0,
-            progress: 0
+            progress: 0,
+            isLive: false
         ))
 
         // 4. command-stop.json
@@ -503,6 +504,43 @@ struct AceEngineClientTests {
                 "\(target.expectedPrefix)/ace/stat/\(expectedPathSuffix)",
                 "\(target.expectedPrefix)/ace/cmd/\(expectedPathSuffix)?method=stop",
             ])
+        }
+    }
+
+    @Test("Decodes is_live in AceStreamStats as Int, Bool, or nil when absent")
+    func decodesIsLiveInStreamStats() async throws {
+        let baseURL = URL(string: "http://127.0.0.1:51234")!
+        let statURL = URL(string: "http://127.0.0.1:6878/ace/stat/live-check")!
+
+        let cases: [(field: String, expected: Bool?)] = [
+            ("\"is_live\": 1,", true),
+            ("\"is_live\": 0,", false),
+            ("\"is_live\": true,", true),
+            ("\"is_live\": false,", false),
+            ("", nil),
+        ]
+
+        for testCase in cases {
+            let json = """
+            {
+              "response": {
+                \(testCase.field)
+                "status": "dl",
+                "peers": 8,
+                "speed_down": 1200,
+                "speed_up": 50,
+                "downloaded": 4096,
+                "uploaded": 512,
+                "progress": 100
+              },
+              "error": null
+            }
+            """
+            let client = AceEngineClient(baseURL: baseURL) { request in
+                (Data(json.utf8), Self.makeHTTPResponse(url: request.url!))
+            }
+            let stats = try await client.fetchStats(statURL: statURL)
+            #expect(stats.isLive == testCase.expected)
         }
     }
 }

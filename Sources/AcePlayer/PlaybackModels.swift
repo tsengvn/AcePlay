@@ -37,6 +37,7 @@ public struct PlaybackSnapshot: Sendable, Equatable {
     public let isPaused: Bool
     public let isBuffering: Bool
     public let demuxerCacheDuration: Double
+    public let duration: Double
     public let volume: Double
     public let isMuted: Bool
     public let videoWidth: Int
@@ -60,12 +61,14 @@ public struct PlaybackSnapshot: Sendable, Equatable {
         audioTracks: [MediaTrack] = [],
         subtitleTracks: [MediaTrack] = [],
         aspectRatio: String = "auto",
-        demuxerCacheDuration: Double = 0
+        demuxerCacheDuration: Double = 0,
+        duration: Double = 0
     ) {
         self.isPlaying = isPlaying
         self.isPaused = isPaused
         self.isBuffering = isBuffering
         self.demuxerCacheDuration = demuxerCacheDuration
+        self.duration = duration
         self.volume = volume
         self.isMuted = isMuted
         self.videoWidth = videoWidth
@@ -88,5 +91,16 @@ public protocol PlaybackBackend: AnyObject {
     func seek(relativeSeconds: Double)
     func setVolume(_ volume: Double, muted: Bool)
     func selectTrack(type: TrackType, id: Int?)
+    func setOptions(deinterlaceMode: DeinterlaceMode, audioLang: String, aspectRatio: String)
     func setOptions(deinterlace: Bool, audioLang: String, aspectRatio: String)
+}
+
+public extension PlaybackBackend {
+    func setOptions(deinterlace: Bool, audioLang: String, aspectRatio: String) {
+        setOptions(
+            deinterlaceMode: deinterlace ? .auto : .off,
+            audioLang: audioLang,
+            aspectRatio: aspectRatio
+        )
+    }
 }

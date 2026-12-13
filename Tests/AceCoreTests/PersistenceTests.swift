@@ -190,6 +190,79 @@ struct PersistenceTests {
         ))
     }
 
+    @Test("DeinterlaceMode round-trips across all modes and falls back to legacy deinterlace Bool")
+    func deinterlaceModeRoundTripAndLegacyFallback() throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent("deinterlace-settings.json")
+
+        #expect(DeinterlaceMode.allCases == [.off, .auto, .force])
+        #expect(DeinterlaceMode.off.mpvOptionValue == "no")
+        #expect(DeinterlaceMode.auto.mpvOptionValue == "auto")
+        #expect(DeinterlaceMode.force.mpvOptionValue == "yes")
+        #expect(DeinterlaceMode.off.displayTitle == "Off")
+        #expect(DeinterlaceMode.auto.displayTitle == "Auto")
+        #expect(DeinterlaceMode.force.displayTitle == "Force")
+
+        for mode in DeinterlaceMode.allCases {
+            let settings = AppSettings(
+                engineMode: .bundledVM,
+                autoStartVM: true,
+                deinterlaceMode: mode,
+                defaultAudioLang: "en",
+                uploadCap: .unlimited
+            )
+            #expect(settings.deinterlace == (mode != .off))
+            try settings.save(to: fileURL)
+            let loaded = AppSettings.load(from: fileURL)
+            #expect(loaded == settings)
+            #expect(loaded.deinterlaceMode == mode)
+        }
+
+        var bridged = AppSettings(deinterlaceMode: .force)
+        #expect(bridged.deinterlace == true)
+        bridged.deinterlace = false
+        #expect(bridged.deinterlaceMode == .off)
+        bridged.deinterlace = true
+        #expect(bridged.deinterlaceMode == .auto)
+
+        let legacyTrueJSON = """
+        {
+          "autoStartVM": true,
+          "defaultAudioLang": "en",
+          "deinterlace": true,
+          "engineMode": { "bundledVM": {} }
+        }
+        """
+        try Data(legacyTrueJSON.utf8).write(to: fileURL, options: .atomic)
+        #expect(AppSettings.load(from: fileURL).deinterlaceMode == .auto)
+
+        let legacyFalseJSON = """
+        {
+          "autoStartVM": true,
+          "defaultAudioLang": "en",
+          "deinterlace": false,
+          "engineMode": { "bundledVM": {} }
+        }
+        """
+        try Data(legacyFalseJSON.utf8).write(to: fileURL, options: .atomic)
+        #expect(AppSettings.load(from: fileURL).deinterlaceMode == .off)
+
+        let unknownModeJSON = """
+        {
+          "autoStartVM": false,
+          "defaultAudioLang": "es",
+          "deinterlaceMode": "yadif",
+          "engineMode": { "bundledVM": {} }
+        }
+        """
+        try Data(unknownModeJSON.utf8).write(to: fileURL, options: .atomic)
+        let unknownDecoded = AppSettings.load(from: fileURL)
+        #expect(unknownDecoded.deinterlaceMode == .auto)
+        #expect(unknownDecoded.defaultAudioLang == "es")
+    }
+
     @Test("ChannelStore handles concurrent TaskGroup recordPlay, toggleFavorite, and rename safely")
     func channelStoreParallelTaskGroupConcurrency() async throws {
         let dir = makeTempDir()

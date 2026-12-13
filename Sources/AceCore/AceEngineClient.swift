@@ -128,7 +128,8 @@ public final class AceEngineClient: Sendable {
             speedUpKBps: raw.speedUp ?? 0,
             downloadedBytes: raw.downloaded ?? 0,
             uploadedBytes: raw.uploaded ?? 0,
-            progress: raw.totalProgress ?? raw.progress ?? 0
+            progress: raw.totalProgress ?? raw.progress ?? 0,
+            isLive: raw.isLive
         )
     }
 
@@ -340,6 +341,7 @@ private struct RawStreamStats: Decodable {
     let uploaded: Int64?
     let totalProgress: Int?
     let progress: Int?
+    let isLive: Bool?
 
     enum CodingKeys: String, CodingKey {
         case status
@@ -350,6 +352,7 @@ private struct RawStreamStats: Decodable {
         case uploaded
         case totalProgress = "total_progress"
         case progress
+        case isLive = "is_live"
     }
 
     init(from decoder: Decoder) throws {
@@ -362,6 +365,14 @@ private struct RawStreamStats: Decodable {
         uploaded = Self.decodeInt64(from: container, forKey: .uploaded)
         totalProgress = Self.decodeInt(from: container, forKey: .totalProgress)
         progress = Self.decodeInt(from: container, forKey: .progress)
+
+        if let boolVal = try? container.decode(Bool.self, forKey: .isLive) {
+            isLive = boolVal
+        } else if let intVal = try? container.decode(Int.self, forKey: .isLive) {
+            isLive = (intVal != 0)
+        } else {
+            isLive = nil
+        }
     }
 
     private static func decodeInt(
