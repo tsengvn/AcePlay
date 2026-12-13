@@ -22,6 +22,22 @@ for arg in "$@"; do
     esac
 done
 
+CLEAN_VERSION=""
+if [[ -n "${APP_VERSION:-}" ]]; then
+    CLEAN_VERSION="${APP_VERSION#[vV]}"
+    if [[ ! "${CLEAN_VERSION}" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
+        echo "Error: Invalid APP_VERSION '${APP_VERSION}'. Expected numeric version like 1.2 or 1.2.3 (optional leading v)." >&2
+        exit 1
+    fi
+fi
+
+if [[ -n "${APP_BUILD:-}" ]]; then
+    if [[ ! "${APP_BUILD}" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+        echo "Error: Invalid APP_BUILD '${APP_BUILD}'. Expected numeric build number like 42 or 1.2.3." >&2
+        exit 1
+    fi
+fi
+
 cd "${REPO_ROOT}"
 
 echo "==> Building AcePlayApp (release, arm64)..."
@@ -48,6 +64,14 @@ mkdir -p "${MACOS_DIR}" "${VM_DEST_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/AcePlayApp"
 chmod +x "${MACOS_DIR}/AcePlayApp"
 cp "${REPO_ROOT}/Packaging/Info.plist" "${CONTENTS_DIR}/Info.plist"
+if [[ -n "${CLEAN_VERSION}" ]]; then
+    echo "==> Setting CFBundleShortVersionString to ${CLEAN_VERSION}..."
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${CLEAN_VERSION}" "${APP_BUNDLE}/Contents/Info.plist"
+fi
+if [[ -n "${APP_BUILD:-}" ]]; then
+    echo "==> Setting CFBundleVersion to ${APP_BUILD}..."
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${APP_BUILD}" "${APP_BUNDLE}/Contents/Info.plist"
+fi
 cp "${REPO_ROOT}/Packaging/AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
 
 if [[ "${SKIP_VM_ASSETS}" == "false" ]]; then
@@ -70,7 +94,7 @@ echo "==> Verifying signature..."
 codesign --verify --strict "${APP_BUNDLE}"
 
 echo "==> Verifying embedded entitlements..."
-codesign -d --entitlements :- "${APP_BUNDLE}"
+codesign -d --entitlements - --xml "${APP_BUNDLE}"
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 if [[ -x "${LSREGISTER}" ]]; then

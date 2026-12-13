@@ -1,0 +1,167 @@
+name: Build & Release macOS App
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print build environment
+        run: |
+          uname -m
+          swift --version
+
+      - name: Cache VM raw downloads
+        uses: actions/cache@v4
+        with:
+          path: build/vm-assets/cache
+          key: vm-assets-cache-v1-${{ runner.arch }}-${{ hashFiles('Scripts/vm-assets.lock') }}
+
+      - name: Cache SwiftPM dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/artifacts
+            .build/checkouts
+            .build/repositories
+            .build/workspace-state.json
+          key: swiftpm-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.resolved', 'Package.swift') }}
+
+      - name: Build VM assets
+        run: ./Scripts/build-vm-assets.sh
+
+      - name: Run tests
+        run: swift test --disable-keychain
+
+      - name: Compute versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            APP_VERSION="${GITHUB_REF_NAME#v}"
+            ARCHIVE_VERSION="${GITHUB_REF_NAME}"
+          else
+            APP_VERSION="0.0.0"
+            ARCHIVE_VERSION="0.0.0-sha.${GITHUB_SHA:0:7}"
+          fi
+          APP_BUILD="${GITHUB_RUN_NUMBER}"
+          {
+            echo "APP_VERSION=${APP_VERSION}"
+            echo "ARCHIVE_VERSION=${ARCHIVE_VERSION}"
+            echo "APP_BUILD=${APP_BUILD}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Package & ad-hoc sign app
+        run: APP_VERSION="${APP_VERSION}" APP_BUILD="${APP_BUILD}" ./Scripts/package-app.sh
+
+      - name: Smoke-test run-unquarantined.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d /tmp/aceplay-quarantine-test.XXXXXX)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          TMP_APP="${TMP_DIR}/AcePlay.app"
+          ditto build/AcePlay.app "${TMP_APP}"
+          xattr -wr com.apple.quarantine "0081;675c0000;Safari;" "${TMP_APP}"
+          test -n "$(xattr -pr com.apple.quarantine "${TMP_APP}" 2>/dev/null || true)"
+          ./Scripts/run-unquarantined.sh --no-open "${TMP_APP}"
+          REMAINING="$(xattr -pr com.apple.quarantine "${TMP_APP}" 2>/dev/null || true)"
+          test -z "${REMAINING}"
+
+      - name: Archive & generate checksums and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ZIP_NAME="AcePlay-${ARCHIVE_VERSION}-macos-arm64.zip"
+          ditto -c -k --norsrc --keepParent build/AcePlay.app "dist/${ZIP_NAME}"
+          cp Scripts/run-unquarantined.sh dist/run-unquarantined.sh
+          chmod +x dist/run-unquarantined.sh
+          (cd dist && shasum -a 256 "${ZIP_NAME}" "run-unquarantined.sh" > SHA256SUMS.txt)
+          {
+            printf '## AcePlay %s (macOS Apple Silicon / arm64)\n\n' "${ARCHIVE_VERSION}"
+            cat <<'EOF'
+          ### Install & Launch on macOS
+
+          This build is ad-hoc signed (not Apple-notarized), so macOS Gatekeeper quarantines downloads from the browser.
+
+          1. Download and unzip the macOS arm64 `.zip` archive and drag `AcePlay.app` into `/Applications`.
+          2. Remove the quarantine attribute and launch AcePlay using either option below:
+
+          **Option A — One-line Terminal command:**
+
+          ```bash
+          xattr -dr com.apple.quarantine /Applications/AcePlay.app && open /Applications/AcePlay.app
+          ```
+
+          **Option B — Verified launcher script:**
+
+          Download `run-unquarantined.sh` from this release and run:
+
+          ```bash
+          bash ~/Downloads/run-unquarantined.sh
+          ```
+
+          The script verifies AcePlay's bundle ID, code signature, and `com.apple.security.virtualization` entitlement before clearing quarantine and opening the app.
+
+          ### Checksums
+
+          Verify downloads against `SHA256SUMS.txt`:
+
+          ```bash
+          shasum -a 256 -c SHA256SUMS.txt
+          ```
+          EOF
+          } > dist/RELEASE_NOTES.md
+
+      - name: Upload Actions artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AcePlay-${{ env.ARCHIVE_VERSION }}-macos-arm64
+          path: dist/
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ZIP_PATH="dist/AcePlay-${ARCHIVE_VERSION}-macos-arm64.zip"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "${ZIP_PATH}" \
+              dist/run-unquarantined.sh \
+              dist/SHA256SUMS.txt \
+              --clobber
+            gh release edit "${TAG}" \
+              --title "AcePlay ${TAG}" \
+              --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "${TAG}" \
+              "${ZIP_PATH}" \
+              dist/run-unquarantined.sh \
+              dist/SHA256SUMS.txt \
+              --title "AcePlay ${TAG}" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi
