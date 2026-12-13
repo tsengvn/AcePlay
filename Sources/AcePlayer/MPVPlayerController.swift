@@ -175,6 +175,7 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
             ("hwdec", "videotoolbox"),
             ("target-prim", "bt.709"),
             ("deinterlace", "auto"),
+            ("subs-with-matching-audio", "forced"),
             ("cache", "yes"),
             ("demuxer-max-bytes", "64MiB"),
             ("cache-pause-initial", "no"),
@@ -333,25 +334,94 @@ public final class MPVPlayerController: PlaybackBackend, @unchecked Sendable {
         }
     }
 
-    public func setOptions(deinterlaceMode: DeinterlaceMode, audioLang: String, aspectRatio: String) {
+    public func setOptions(
+        deinterlaceMode: DeinterlaceMode,
+        audioLang: String,
+        aspectRatio: String,
+        videoResolution: VideoResolutionPreset
+    ) {
         let deinterlaceValue = deinterlaceMode.mpvOptionValue
         let trimmedAspect = aspectRatio.trimmingCharacters(in: .whitespacesAndNewlines)
         let aspectValue = (trimmedAspect.isEmpty || trimmedAspect.lowercased() == "auto") ? "-1" : trimmedAspect
+        let (alang, slang) = AceLanguageMapper.mpvTrackLanguages(for: audioLang)
+
+        let maxH = videoResolution.maxPixelHeight.map { CGFloat($0) }
+        let hostView = self.hostView
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                hostView.setMaxRenderPixelHeight(maxH)
+            }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    hostView.setMaxRenderPixelHeight(maxH)
+                }
+            }
+        }
+
+        // Fast preset mirrors mpv v0.41 profile=fast; default preset restores exact mpv v0.41 defaults.
+        let scalerOptions: [(String, String)] = videoResolution.isFastScaler
+            ? [
+                ("scale", "bilinear"),
+                ("cscale", ""),
+                ("dscale", "bilinear"),
+                ("dither", "no"),
+                ("correct-downscaling", "no"),
+                ("linear-downscaling", "no"),
+                ("sigmoid-upscaling", "no"),
+                ("hdr-compute-peak", "no"),
+            ]
+            : [
+                ("scale", "lanczos"),
+                ("cscale", ""),
+                ("dscale", "hermite"),
+                ("dither", "fruit"),
+                ("correct-downscaling", "yes"),
+                ("linear-downscaling", "yes"),
+                ("sigmoid-upscaling", "yes"),
+                ("hdr-compute-peak", "auto"),
+            ]
 
         eventQueue.async { [weak self] in
             guard let self, let mpv = self.activeMPVHandle() else { return }
             _ = mpv_set_property_string(mpv, "deinterlace", deinterlaceValue)
-            _ = mpv_set_property_string(mpv, "alang", audioLang)
+            _ = mpv_set_property_string(mpv, "alang", alang)
+            _ = mpv_set_property_string(mpv, "slang", slang)
             _ = mpv_set_property_string(mpv, "video-aspect-override", aspectValue)
+            for (key, value) in scalerOptions {
+                _ = mpv_set_property_string(mpv, key, value)
+            }
         }
+    }
+
+    public func setOptions(deinterlaceMode: DeinterlaceMode, audioLang: String, aspectRatio: String) {
+        setOptions(
+            deinterlaceMode: deinterlaceMode,
+            audioLang: audioLang,
+            aspectRatio: aspectRatio,
+            videoResolution: .original
+        )
     }
 
     public func setOptions(deinterlace: Bool, audioLang: String, aspectRatio: String) {
         setOptions(
             deinterlaceMode: deinterlace ? .auto : .off,
             audioLang: audioLang,
-            aspectRatio: aspectRatio
+            aspectRatio: aspectRatio,
+            videoResolution: .original
         )
+    }
+
+    internal func readPropertyStringSync(_ name: String) -> String? {
+        eventQueue.sync {
+            guard let mpv = self.activeMPVHandle(),
+                  let cStr = mpv_get_property_string(mpv, name)
+            else {
+                return nil
+            }
+            defer { mpv_free(cStr) }
+            return String(cString: cStr)
+        }
     }
 
     public func shutdownSync(timeoutSeconds: Double) {

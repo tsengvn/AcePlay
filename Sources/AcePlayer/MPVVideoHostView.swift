@@ -447,8 +447,9 @@ internal final class MPVOpenGLLayer: CAOpenGLLayer, @unchecked Sendable {
     }
 }
 
-public final class MPVVideoHostView: NSView {
+public final class MPVVideoHostView: NSView, NSViewLayerContentScaleDelegate {
     internal nonisolated let openGLLayer: MPVOpenGLLayer
+    private var maxRenderPixelHeight: CGFloat?
 
     public override init(frame frameRect: NSRect) {
         let glLayer = MPVOpenGLLayer()
@@ -470,6 +471,24 @@ public final class MPVVideoHostView: NSView {
         openGLLayer
     }
 
+    @MainActor
+    public func setMaxRenderPixelHeight(_ height: CGFloat?) {
+        let sanitized = height.flatMap { $0 > 0 ? $0 : nil }
+        guard maxRenderPixelHeight != sanitized else { return }
+        maxRenderPixelHeight = sanitized
+        syncBackingScale()
+    }
+
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncBackingScale()
+    }
+
+    public override func layout() {
+        super.layout()
+        syncBackingScale()
+    }
+
     public override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         syncBackingScale()
@@ -480,10 +499,31 @@ public final class MPVVideoHostView: NSView {
         syncBackingScale()
     }
 
-    private func syncBackingScale() {
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        if openGLLayer.contentsScale != scale {
-            openGLLayer.contentsScale = scale
+    /// Prevent AppKit from resetting a capped contentsScale when moving across displays.
+    public nonisolated func layer(
+        _ layer: CALayer,
+        shouldInheritContentsScale newScale: CGFloat,
+        from window: NSWindow
+    ) -> Bool {
+        MainActor.assumeIsolated {
+            syncBackingScale(nativeScaleOverride: newScale)
+            return maxRenderPixelHeight == nil
+        }
+    }
+
+    private func syncBackingScale(nativeScaleOverride: CGFloat? = nil) {
+        let nativeScale = nativeScaleOverride ?? window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let targetScale: CGFloat
+        if let maxH = maxRenderPixelHeight {
+            let fittedHeight = min(bounds.height, bounds.width * 9.0 / 16.0)
+            guard fittedHeight > 0 else { return }
+            targetScale = min(nativeScale, max(0.25, maxH / fittedHeight))
+        } else {
+            targetScale = nativeScale
+        }
+
+        if abs(openGLLayer.contentsScale - targetScale) > 0.001 {
+            openGLLayer.contentsScale = targetScale
             openGLLayer.setNeedsDisplay()
         }
     }

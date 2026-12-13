@@ -91,16 +91,32 @@ public protocol PlaybackBackend: AnyObject {
     func seek(relativeSeconds: Double)
     func setVolume(_ volume: Double, muted: Bool)
     func selectTrack(type: TrackType, id: Int?)
+    func setOptions(
+        deinterlaceMode: DeinterlaceMode,
+        audioLang: String,
+        aspectRatio: String,
+        videoResolution: VideoResolutionPreset
+    )
     func setOptions(deinterlaceMode: DeinterlaceMode, audioLang: String, aspectRatio: String)
     func setOptions(deinterlace: Bool, audioLang: String, aspectRatio: String)
 }
 
 public extension PlaybackBackend {
+    func setOptions(deinterlaceMode: DeinterlaceMode, audioLang: String, aspectRatio: String) {
+        setOptions(
+            deinterlaceMode: deinterlaceMode,
+            audioLang: audioLang,
+            aspectRatio: aspectRatio,
+            videoResolution: .original
+        )
+    }
+
     func setOptions(deinterlace: Bool, audioLang: String, aspectRatio: String) {
         setOptions(
             deinterlaceMode: deinterlace ? .auto : .off,
             audioLang: audioLang,
-            aspectRatio: aspectRatio
+            aspectRatio: aspectRatio,
+            videoResolution: .original
         )
     }
 }

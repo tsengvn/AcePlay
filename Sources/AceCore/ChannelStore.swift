@@ -7,6 +7,17 @@ public struct ChannelRecord: Identifiable, Codable, Sendable, Equatable {
     public var rawInput: String
     public var isFavorite: Bool
     public var lastPlayedAt: Date
+    public var hasCustomTitle: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case source
+        case rawInput
+        case isFavorite
+        case lastPlayedAt
+        case hasCustomTitle
+    }
 
     public init(
         id: UUID = UUID(),
@@ -14,7 +25,8 @@ public struct ChannelRecord: Identifiable, Codable, Sendable, Equatable {
         source: AceStreamSource,
         rawInput: String,
         isFavorite: Bool = false,
-        lastPlayedAt: Date = Date()
+        lastPlayedAt: Date = Date(),
+        hasCustomTitle: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -22,6 +34,18 @@ public struct ChannelRecord: Identifiable, Codable, Sendable, Equatable {
         self.rawInput = rawInput
         self.isFavorite = isFavorite
         self.lastPlayedAt = lastPlayedAt
+        self.hasCustomTitle = hasCustomTitle
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.source = try container.decode(AceStreamSource.self, forKey: .source)
+        self.rawInput = try container.decode(String.self, forKey: .rawInput)
+        self.isFavorite = try container.decode(Bool.self, forKey: .isFavorite)
+        self.lastPlayedAt = try container.decode(Date.self, forKey: .lastPlayedAt)
+        self.hasCustomTitle = (try? container.decodeIfPresent(Bool.self, forKey: .hasCustomTitle)) ?? false
     }
 }
 
@@ -49,11 +73,21 @@ public actor ChannelStore {
         records.filter { !$0.isFavorite }
     }
 
-    public func recordPlay(title: String, source: AceStreamSource, rawInput: String) async throws {
+    public func recordPlay(
+        title: String,
+        source: AceStreamSource,
+        rawInput: String,
+        isCustomTitle: Bool = false
+    ) async throws {
         let now = Date()
-        if let existingIndex = records.firstIndex(where: { $0.source == source }) {
+        let key = source.canonicalKey
+        if let existingIndex = records.firstIndex(where: { $0.source.canonicalKey == key }) {
             var updated = records.remove(at: existingIndex)
-            updated.title = title
+            if !(updated.hasCustomTitle && !isCustomTitle) {
+                updated.title = title
+                updated.hasCustomTitle = isCustomTitle
+            }
+            updated.source = source
             updated.rawInput = rawInput
             updated.lastPlayedAt = now
             records.insert(updated, at: 0)
@@ -63,7 +97,8 @@ public actor ChannelStore {
                 source: source,
                 rawInput: rawInput,
                 isFavorite: false,
-                lastPlayedAt: now
+                lastPlayedAt: now,
+                hasCustomTitle: isCustomTitle
             )
             records.insert(record, at: 0)
         }
@@ -80,8 +115,33 @@ public actor ChannelStore {
     }
 
     public func rename(id: UUID, title: String) async throws {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         guard let index = records.firstIndex(where: { $0.id == id }) else { return }
-        records[index].title = title
+        records[index].title = trimmed
+        records[index].hasCustomTitle = true
+        try persist()
+    }
+
+    public func upsertCustomTitle(title: String, source: AceStreamSource, rawInput: String) async throws {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let key = source.canonicalKey
+        if let index = records.firstIndex(where: { $0.source.canonicalKey == key }) {
+            records[index].title = trimmed
+            records[index].hasCustomTitle = true
+        } else {
+            let record = ChannelRecord(
+                title: trimmed,
+                source: source,
+                rawInput: rawInput,
+                isFavorite: false,
+                lastPlayedAt: Date(),
+                hasCustomTitle: true
+            )
+            records.insert(record, at: 0)
+            pruneNonFavorites()
+        }
         try persist()
     }
 

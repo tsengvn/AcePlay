@@ -86,54 +86,8 @@ public final class AceEngineClient: Sendable {
 
     /// Maps ISO 639-1 (2-letter) codes to 3-letter ISO 639-2 tags expected by pysegmenter.so.
     public static func normalizeAudioLanguageToISO639_2(_ rawCode: String?) -> String? {
-        guard let rawCode else { return nil }
-        let trimmed = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return nil }
-
-        let primary = trimmed.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? trimmed
-        guard !primary.isEmpty, primary != "und", primary != "auto", primary != "none" else {
-            return nil
-        }
-
-        if let mapped = iso639_1ToISO639_2[primary] {
-            return mapped
-        }
-        if primary.count == 3, primary.allSatisfy({ $0 >= "a" && $0 <= "z" }) {
-            return primary
-        }
-        return nil
+        AceLanguageMapper.normalizeToISO639_2(rawCode)
     }
-
-    private static let iso639_1ToISO639_2: [String: String] = [
-        "ar": "ara",
-        "cs": "ces",
-        "da": "dan",
-        "de": "deu",
-        "el": "ell",
-        "en": "eng",
-        "es": "spa",
-        "fi": "fin",
-        "fr": "fra",
-        "he": "heb",
-        "hi": "hin",
-        "hu": "hun",
-        "id": "ind",
-        "it": "ita",
-        "ja": "jpn",
-        "ko": "kor",
-        "nl": "nld",
-        "no": "nor",
-        "pl": "pol",
-        "pt": "por",
-        "ro": "ron",
-        "ru": "rus",
-        "sv": "swe",
-        "th": "tha",
-        "tr": "tur",
-        "uk": "ukr",
-        "vi": "vie",
-        "zh": "zho",
-    ]
 
     private func startSession(
         path: String,

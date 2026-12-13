@@ -437,4 +437,186 @@ struct PersistenceTests {
             #expect(await store.allChannels().isEmpty)
         }
     }
+
+    @Test("AppLanguage and VideoResolutionPreset round-trip, localize cleanly, and decode unknown values without losing Remote settings")
+    func v03SettingsRoundTripAndTolerantDecoding() throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent("v03-settings.json")
+
+        #expect(AppLanguage.allCases == [.english, .vietnamese])
+        #expect(AppLanguage.english.displayName == "English")
+        #expect(AppLanguage.vietnamese.displayName == "Tiếng Việt")
+
+        #expect(VideoResolutionPreset.allCases == [.original, .p1080, .p720, .p480])
+        #expect(VideoResolutionPreset.original.maxPixelHeight == nil)
+        #expect(VideoResolutionPreset.p1080.maxPixelHeight == 1080)
+        #expect(VideoResolutionPreset.p720.maxPixelHeight == 720)
+        #expect(VideoResolutionPreset.p480.maxPixelHeight == 480)
+        #expect(VideoResolutionPreset.original.isFastScaler == false)
+        #expect(VideoResolutionPreset.p1080.isFastScaler == false)
+        #expect(VideoResolutionPreset.p720.isFastScaler == true)
+        #expect(VideoResolutionPreset.p480.isFastScaler == true)
+        #expect(VideoResolutionPreset.original.displayTitle == "Original")
+        #expect(VideoResolutionPreset.original.localizedTitle(.vietnamese) == "Gốc")
+        #expect(DeinterlaceMode.off.localizedTitle(.vietnamese) == "Tắt")
+        #expect(DeinterlaceMode.auto.localizedTitle(.vietnamese) == "Tự động")
+        #expect(DeinterlaceMode.force.localizedTitle(.vietnamese) == "Bắt buộc")
+        #expect(UploadCapPreset.unlimited.localizedTitle(.vietnamese) == "Không giới hạn")
+
+        for lang in AppLanguage.allCases {
+            for res in VideoResolutionPreset.allCases {
+                let settings = AppSettings(
+                    engineMode: .remote(host: "10.1.2.3", port: 6878),
+                    autoStartVM: false,
+                    deinterlaceMode: .force,
+                    defaultAudioLang: "vi",
+                    uploadCap: .kb256,
+                    appLanguage: lang,
+                    videoResolution: res
+                )
+                try settings.save(to: fileURL)
+                let loaded = AppSettings.load(from: fileURL)
+                #expect(loaded == settings)
+                #expect(loaded.appLanguage == lang)
+                #expect(loaded.videoResolution == res)
+            }
+        }
+
+        // Unknown future appLanguage + videoResolution must fall back to defaults while preserving Remote Engine settings
+        let unknownJSON = """
+        {
+          "appLanguage": "ko",
+          "autoStartVM": false,
+          "defaultAudioLang": "vi",
+          "deinterlaceMode": "auto",
+          "engineMode": {
+            "remote": {
+              "host": "192.168.10.20",
+              "port": 6880
+            }
+          },
+          "uploadCap": "kb64",
+          "videoResolution": "p2160"
+        }
+        """
+        try Data(unknownJSON.utf8).write(to: fileURL, options: .atomic)
+        let decoded = AppSettings.load(from: fileURL)
+        #expect(decoded == AppSettings(
+            engineMode: .remote(host: "192.168.10.20", port: 6880),
+            autoStartVM: false,
+            deinterlaceMode: .auto,
+            defaultAudioLang: "vi",
+            uploadCap: .kb64,
+            appLanguage: .english,
+            videoResolution: .original
+        ))
+    }
+
+    @Test("AceLanguageMapper maps ISO 639 codes to mpv alang/slang pairs")
+    func mpvLanguageMapping() {
+        #expect(AceLanguageMapper.mpvTrackLanguages(for: "vi") == (alang: "vi,vie,en,eng", slang: "vi,vie"))
+        #expect(AceLanguageMapper.mpvTrackLanguages(for: "vie") == (alang: "vi,vie,en,eng", slang: "vi,vie"))
+        #expect(AceLanguageMapper.mpvTrackLanguages(for: "en") == (alang: "en,eng", slang: "en,eng"))
+        #expect(AceLanguageMapper.mpvTrackLanguages(for: "eng") == (alang: "en,eng", slang: "en,eng"))
+        #expect(AceLanguageMapper.mpvTrackLanguages(for: "es") == (alang: "es,spa", slang: "es,spa"))
+        #expect(AceLanguageMapper.mpvTrackLanguages(for: "fr") == (alang: "fr,fra,fre", slang: "fr,fra,fre"))
+        #expect(AceLanguageMapper.mpvTrackLanguages(for: "de") == (alang: "de,deu,ger", slang: "de,deu,ger"))
+        #expect(AceLanguageMapper.mpvTrackLanguages(for: "ja") == (alang: "ja,jpn", slang: "ja,jpn"))
+        #expect(AceLanguageMapper.mpvTrackLanguages(for: "und") == (alang: "", slang: ""))
+        #expect(AceLanguageMapper.mpvTrackLanguages(for: "") == (alang: "", slang: ""))
+    }
+
+    @Test("ChannelStore preserves custom titles across replays, supports pre-dl upsertCustomTitle, canonical deduplication, and rejects blank renames")
+    func channelStoreCustomTitlesCanonicalDedupAndBlankGuard() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent("custom-channels.json")
+
+        let store = ChannelStore(fileURL: fileURL)
+        let cidHex = "0123456789abcdef0123456789abcdef01234567"
+        let cidSource = AceStreamSource.contentID(cidHex)
+
+        // 1. Pre-.dl rename via upsertCustomTitle persists immediately and survives subsequent non-custom recordPlay
+        try await store.upsertCustomTitle(title: "  VTV1 HD  ", source: cidSource, rawInput: "acestream://\(cidHex)")
+        let afterUpsert = try #require(await store.allChannels().first)
+        #expect(afterUpsert.title == "VTV1 HD")
+        #expect(afterUpsert.hasCustomTitle == true)
+
+        try await store.recordPlay(title: "Stream 01234567…", source: cidSource, rawInput: cidHex, isCustomTitle: false)
+        let afterNonCustomReplay = try #require(await store.allChannels().first)
+        #expect(afterNonCustomReplay.id == afterUpsert.id)
+        #expect(afterNonCustomReplay.title == "VTV1 HD")
+        #expect(afterNonCustomReplay.hasCustomTitle == true)
+
+        // Explicit custom title on replay replaces previous custom title
+        try await store.recordPlay(title: "VTV1 Sports", source: cidSource, rawInput: cidHex, isCustomTitle: true)
+        #expect(await store.allChannels().first?.title == "VTV1 Sports")
+
+        // 2. Whitespace-only rename and upsertCustomTitle are ignored
+        try await store.rename(id: afterUpsert.id, title: "   \n\t  ")
+        #expect(await store.allChannels().first?.title == "VTV1 Sports")
+        try await store.upsertCustomTitle(title: "   ", source: cidSource, rawInput: cidHex)
+        #expect(await store.allChannels().first?.title == "VTV1 Sports")
+
+        // Valid rename trims whitespace and sets hasCustomTitle
+        try await store.rename(id: afterUpsert.id, title: "  VTV1 Live  ")
+        #expect(await store.allChannels().first?.title == "VTV1 Live")
+
+        // 3. Canonical deduplication for magnet URIs (case-insensitive BTIH + different trackers)
+        let magnetA = AceStreamSource.magnet("magnet:?xt=urn:btih:ABCDEF0123456789ABCDEF0123456789ABCDEF01&tr=http://a.example")
+        let magnetB = AceStreamSource.magnet("magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01&dn=Show&tr=http://b.example")
+        #expect(magnetA.canonicalKey == magnetB.canonicalKey)
+        try await store.recordPlay(title: "My Magnet", source: magnetA, rawInput: "magnetA", isCustomTitle: true)
+        try await store.recordPlay(title: "Show", source: magnetB, rawInput: "magnetB", isCustomTitle: false)
+        let magnetMatches = await store.allChannels().filter { $0.source.canonicalKey == magnetA.canonicalKey }
+        #expect(magnetMatches.count == 1)
+        #expect(magnetMatches[0].title == "My Magnet")
+
+        // 4. Canonical deduplication for .acelive local file paths (symlinks & relative segments)
+        let realAcelive = dir.appendingPathComponent("match.acelive")
+        try Data("acelive".utf8).write(to: realAcelive)
+        let symlinkAcelive = dir.appendingPathComponent("alias.acelive")
+        try FileManager.default.createSymbolicLink(at: symlinkAcelive, withDestinationURL: realAcelive)
+        let dotDotURL = URL(fileURLWithPath: "\(dir.path)/sub/../match.acelive")
+
+        let fileSrc1 = AceStreamSource.localFile(realAcelive)
+        let fileSrc2 = AceStreamSource.localFile(symlinkAcelive)
+        let fileSrc3 = AceStreamSource.localFile(dotDotURL)
+        #expect(fileSrc1.canonicalKey == fileSrc2.canonicalKey)
+        #expect(fileSrc1.canonicalKey == fileSrc3.canonicalKey)
+
+        try await store.recordPlay(title: "Champions League", source: fileSrc1, rawInput: realAcelive.path, isCustomTitle: true)
+        try await store.recordPlay(title: "alias", source: fileSrc2, rawInput: symlinkAcelive.path, isCustomTitle: false)
+        let fileMatches = await store.allChannels().filter { $0.source.canonicalKey == fileSrc1.canonicalKey }
+        #expect(fileMatches.count == 1)
+        #expect(fileMatches[0].title == "Champions League")
+
+        // 5. Reload persisted records and verify legacy channels.json missing hasCustomTitle decodes to false
+        let reloaded = ChannelStore(fileURL: fileURL)
+        let persisted = await reloaded.allChannels()
+        #expect(persisted.count == 3)
+        #expect(persisted.first(where: { $0.id == afterUpsert.id })?.hasCustomTitle == true)
+
+        let legacyChannelsURL = dir.appendingPathComponent("legacy-channels.json")
+        let legacyChannelsJSON = """
+        [
+          {
+            "id": "\(UUID().uuidString)",
+            "isFavorite": false,
+            "lastPlayedAt": 750000000,
+            "rawInput": "acestream://\(cidHex)",
+            "source": { "contentID": { "_0": "\(cidHex)" } },
+            "title": "Legacy Channel"
+          }
+        ]
+        """
+        try Data(legacyChannelsJSON.utf8).write(to: legacyChannelsURL, options: .atomic)
+        let legacyStore = ChannelStore(fileURL: legacyChannelsURL)
+        let legacyRecord = try #require(await legacyStore.allChannels().first)
+        #expect(legacyRecord.title == "Legacy Channel")
+        #expect(legacyRecord.hasCustomTitle == false)
+    }
 }

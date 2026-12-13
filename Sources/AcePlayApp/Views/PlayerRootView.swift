@@ -10,6 +10,8 @@ struct PlayerRootView: View {
     @State private var isHUDVisible: Bool = true
     @State private var isDropTargeted: Bool = false
     @State private var hudHideTask: Task<Void, Never>?
+    @State private var isEditingActiveTitle: Bool = false
+    @State private var activeTitleDraft: String = ""
 
     private var shouldKeepHUDVisible: Bool {
         coordinator.uiMode != .playing
@@ -19,6 +21,7 @@ struct PlayerRootView: View {
             || coordinator.isSettingsPresented
             || coordinator.isRoutePickerPresented
             || coordinator.isAirPlayActive
+            || isEditingActiveTitle
     }
 
     private var effectiveHUDVisible: Bool {
@@ -139,8 +142,17 @@ struct PlayerRootView: View {
             if newMode == .playing {
                 wakeHUD()
             } else {
+                isEditingActiveTitle = false
                 hudHideTask?.cancel()
                 isHUDVisible = true
+            }
+        }
+        .onChange(of: isEditingActiveTitle) { _, editing in
+            if editing {
+                hudHideTask?.cancel()
+                isHUDVisible = true
+            } else {
+                scheduleHUDHide()
             }
         }
         .onChange(of: coordinator.playbackSnapshot.isPaused) { _, paused in
@@ -202,7 +214,7 @@ struct PlayerRootView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 10, weight: .semibold))
-                    Text("⌘K Quick Switcher")
+                    Text(coordinator.tr("⌘K Quick Switcher", "⌘K Chuyển nhanh"))
                         .font(.system(size: 11, weight: .medium))
                 }
                 .padding(.horizontal, 9)
@@ -253,7 +265,7 @@ struct PlayerRootView: View {
                     .foregroundStyle(.white)
             }
             .buttonStyle(.plain)
-            .help("Settings (⌘,)")
+            .help(coordinator.tr("Settings (⌘,)", "Cài đặt (⌘,)"))
         }
         .padding(.horizontal, 12)
         .padding(.top, 10)
@@ -276,8 +288,8 @@ struct PlayerRootView: View {
                 HStack(spacing: 8) {
                     Text(
                         coordinator.playbackSnapshot.isPaused
-                            ? "PAUSED"
-                            : (coordinator.isCurrentStreamLive ? "● LIVE" : "VOD")
+                            ? coordinator.tr("PAUSED", "TẠM DỪNG")
+                            : (coordinator.isCurrentStreamLive ? coordinator.tr("● LIVE", "● TRỰC TIẾP") : "VOD")
                     )
                         .font(.system(size: 10, weight: .bold))
                         .tracking(0.4)
@@ -291,10 +303,37 @@ struct PlayerRootView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 4))
                         .foregroundStyle(.white)
 
-                    Text(coordinator.activeChannelTitle)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
+                    if isEditingActiveTitle {
+                        InlineTitleEditor(
+                            text: $activeTitleDraft,
+                            placeholder: coordinator.tr("Stream name", "Tên luồng"),
+                            onCommit: {
+                                coordinator.renameActiveStream(newTitle: activeTitleDraft)
+                                isEditingActiveTitle = false
+                            },
+                            onCancel: {
+                                isEditingActiveTitle = false
+                            }
+                        )
+                        .frame(maxWidth: 220)
+                    } else {
+                        Text(coordinator.activeChannelTitle)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+
+                        Button {
+                            activeTitleDraft = coordinator.activeChannelTitle
+                            isEditingActiveTitle = true
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.white.opacity(0.65))
+                                .frame(width: 20, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .help(coordinator.tr("Rename stream", "Đổi tên luồng"))
+                    }
 
                     if coordinator.isAirPlayActive {
                         HStack(spacing: 4) {
@@ -346,7 +385,9 @@ struct PlayerRootView: View {
                         .clipShape(Capsule())
 
                     hudMiniButton(
-                        title: coordinator.isFloatOnTop ? "Pinned" : "Float",
+                        title: coordinator.isFloatOnTop
+                            ? coordinator.tr("Pinned", "Đã ghim")
+                            : coordinator.tr("Float", "Ghim"),
                         systemImage: coordinator.isFloatOnTop ? "pin.fill" : "pin",
                         isActive: coordinator.isFloatOnTop
                     ) {
@@ -354,7 +395,7 @@ struct PlayerRootView: View {
                     }
 
                     hudMiniButton(
-                        title: "Open in VLC",
+                        title: coordinator.tr("Open in VLC", "Mở bằng VLC"),
                         systemImage: "arrow.up.forward.app",
                         isActive: false
                     ) {
@@ -374,7 +415,9 @@ struct PlayerRootView: View {
                     // Left group
                     HStack(spacing: 6) {
                         hudActionButton(
-                            label: coordinator.playbackSnapshot.isPaused ? "Play" : "Pause",
+                            label: coordinator.playbackSnapshot.isPaused
+                                ? coordinator.tr("Play", "Phát")
+                                : coordinator.tr("Pause", "Tạm dừng"),
                             systemImage: coordinator.playbackSnapshot.isPaused ? "play.fill" : "pause.fill"
                         ) {
                             coordinator.togglePlayPause()
@@ -386,7 +429,7 @@ struct PlayerRootView: View {
 
                         if coordinator.isCurrentStreamLive {
                             hudActionButton(
-                                label: "● Live",
+                                label: coordinator.tr("● Live", "● Trực tiếp"),
                                 isActive: !coordinator.playbackSnapshot.isPaused
                             ) {
                                 coordinator.snapToLive()
@@ -422,17 +465,26 @@ struct PlayerRootView: View {
                         hudActionButton(
                             label: activeTrackButtonLabel,
                             systemImage: "captions.bubble",
-                            isActive: coordinator.isTrackPopoverOpen
+                            isActive: coordinator.isTrackPopoverOpen,
+                            maxLabelWidth: 130
                         ) {
                             coordinator.isTrackPopoverOpen.toggle()
                         }
+
+                        hudActionButton(
+                            label: coordinator.settings.videoResolution.localizedTitle(coordinator.settings.appLanguage),
+                            isActive: coordinator.settings.videoResolution != .original
+                        ) {
+                            coordinator.cycleVideoResolution()
+                        }
+                        .help(coordinator.l10n.resolutionHelpTooltip)
 
                         hudActionButton(
                             label: coordinator.playbackSnapshot.aspectRatio.uppercased()
                         ) {
                             coordinator.cycleAspectRatio()
                         }
-                        .help("Cycle aspect ratio (auto / 16:9 / 4:3)")
+                        .help(coordinator.tr("Cycle aspect ratio (auto / 16:9 / 4:3)", "Đổi tỷ lệ khung hình (tự động / 16:9 / 4:3)"))
 
                         AirPlayRoutePickerButton(
                             player: coordinator.airPlayController.avPlayer,
@@ -463,7 +515,7 @@ struct PlayerRootView: View {
                         ) {
                             coordinator.toggleFullscreen()
                         }
-                        .help("Toggle Fullscreen")
+                        .help(coordinator.tr("Toggle Fullscreen", "Bật/tắt toàn màn hình"))
                     }
                 }
             }
@@ -499,9 +551,9 @@ struct PlayerRootView: View {
 
     private var activeTrackButtonLabel: String {
         if let selectedAudio = coordinator.playbackSnapshot.audioTracks.first(where: \.isSelected) {
-            return "Audio: \(selectedAudio.title)"
+            return coordinator.l10n.audioLabel(selectedAudio.title)
         }
-        return "Audio / Sub"
+        return coordinator.tr("Audio / Sub", "Âm thanh / Phụ đề")
     }
 
     private func hudMiniButton(
@@ -538,6 +590,7 @@ struct PlayerRootView: View {
         label: String? = nil,
         systemImage: String? = nil,
         isActive: Bool = false,
+        maxLabelWidth: CGFloat? = nil,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
@@ -550,6 +603,8 @@ struct PlayerRootView: View {
                     Text(label)
                         .font(.system(size: 11, weight: .medium))
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: maxLabelWidth)
                 }
             }
             .frame(height: 26)
@@ -570,7 +625,7 @@ struct PlayerRootView: View {
             Image(systemName: "airplayvideo")
                 .font(.system(size: 40, weight: .light))
                 .foregroundStyle(Color(red: 147 / 255, green: 197 / 255, blue: 253 / 255))
-            Text("AirPlay Active")
+            Text(coordinator.tr("AirPlay Active", "Đang phát qua AirPlay"))
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(.white)
             if !coordinator.activeChannelTitle.isEmpty {
@@ -579,7 +634,7 @@ struct PlayerRootView: View {
                     .foregroundStyle(.white.opacity(0.78))
                     .lineLimit(1)
             }
-            Text("Video is playing on your AirPlay display")
+            Text(coordinator.tr("Video is playing on your AirPlay display", "Video đang phát trên thiết bị AirPlay của bạn"))
                 .font(.system(size: 12))
                 .foregroundStyle(.white.opacity(0.55))
         }
@@ -596,8 +651,8 @@ struct PlayerRootView: View {
 
     private var bufferingOverlayPill: some View {
         let label = coordinator.currentStats?.status == .buf
-            ? "Waiting for peers…"
-            : "Buffering…"
+            ? coordinator.tr("Waiting for peers…", "Đang chờ nguồn…")
+            : coordinator.tr("Buffering…", "Đang tải đệm…")
         return HStack(spacing: 10) {
             ProgressView()
                 .controlSize(.small)
@@ -739,10 +794,10 @@ private struct TrackPopoverView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            sectionTitle("Audio Track")
+            sectionTitle(coordinator.tr("Audio Track", "Kênh âm thanh"))
 
             if coordinator.playbackSnapshot.audioTracks.isEmpty {
-                Text("No audio tracks detected")
+                Text(coordinator.tr("No audio tracks detected", "Không phát hiện kênh âm thanh"))
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.5))
                     .padding(.horizontal, 6)
@@ -762,10 +817,10 @@ private struct TrackPopoverView: View {
                 .overlay(Color.white.opacity(0.1))
                 .padding(.vertical, 2)
 
-            sectionTitle("Subtitles")
+            sectionTitle(coordinator.tr("Subtitles", "Phụ đề"))
 
             let hasSelectedSub = coordinator.playbackSnapshot.subtitleTracks.contains(where: \.isSelected)
-            trackOptionRow(title: "Off", isSelected: !hasSelectedSub) {
+            trackOptionRow(title: coordinator.tr("Off", "Tắt"), isSelected: !hasSelectedSub) {
                 coordinator.selectSubtitleTrack(id: nil)
             }
 

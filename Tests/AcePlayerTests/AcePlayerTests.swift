@@ -506,15 +506,19 @@ private func waitUntil(
     return condition()
 }
 
-private func sampleFixtureURL() throws -> URL {
+private func fixtureURL(named filename: String) throws -> URL {
     guard let fixturesDir = Bundle.module.url(forResource: "Fixtures", withExtension: nil) else {
         throw NSError(domain: "AcePlayerTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Fixtures bundle missing"])
     }
-    let sampleURL = fixturesDir.appendingPathComponent("sample.ts")
-    guard FileManager.default.fileExists(atPath: sampleURL.path) else {
-        throw NSError(domain: "AcePlayerTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "sample.ts missing"])
+    let fileURL = fixturesDir.appendingPathComponent(filename)
+    guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        throw NSError(domain: "AcePlayerTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "\(filename) missing"])
     }
-    return sampleURL
+    return fileURL
+}
+
+private func sampleFixtureURL() throws -> URL {
+    try fixtureURL(named: "sample.ts")
 }
 
 @MainActor
@@ -1027,5 +1031,116 @@ struct AcePlayerTests {
         budget.reset()
         #expect(budget.attempts == 0)
         #expect(budget.consumeAttempt() == 1.0)
+    }
+
+    @Test("VideoResolutionPreset clamps MPVOpenGLLayer contentsScale across 16:9 and 16:10 frames, tracks setFrameSize, and toggles mpv fast scalers")
+    @MainActor
+    func videoResolutionClampsContentsScaleAndTogglesFastScalers() throws {
+        let hostView = MPVVideoHostView(frame: NSRect(x: 0, y: 0, width: 1024, height: 576))
+        let controller = MPVPlayerController(hostView: hostView)
+        defer { controller.shutdownSync(timeoutSeconds: 3.0) }
+        let nativeScale = hostView.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        #expect(controller.failedOptions.isEmpty, "Unexpected mpv option failures: \(controller.failedOptions)")
+
+        // 16:9 frame (1024x576) with 480p cap -> targetScale = min(nativeScale, 480 / 576)
+        controller.setOptions(deinterlaceMode: .auto, audioLang: "en", aspectRatio: "auto", videoResolution: .p480)
+        let expected480On1024 = min(nativeScale, max(0.25, 480.0 / 576.0))
+        #expect(abs(hostView.openGLLayer.contentsScale - expected480On1024) < 0.002)
+
+        // Verify all 8 fast scaler properties applied on .p480
+        #expect(controller.readPropertyStringSync("scale") == "bilinear")
+        #expect(controller.readPropertyStringSync("cscale") == "")
+        #expect(controller.readPropertyStringSync("dscale") == "bilinear")
+        #expect(controller.readPropertyStringSync("dither") == "no")
+        #expect(controller.readPropertyStringSync("correct-downscaling") == "no")
+        #expect(controller.readPropertyStringSync("linear-downscaling") == "no")
+        #expect(controller.readPropertyStringSync("sigmoid-upscaling") == "no")
+        #expect(controller.readPropertyStringSync("hdr-compute-peak") == "no")
+
+        // Resizing to 1280x720 via setFrameSize updates contentsScale dynamically to 480 / 720
+        hostView.setFrameSize(NSSize(width: 1280, height: 720))
+        let expected480On1280 = min(nativeScale, max(0.25, 480.0 / 720.0))
+        #expect(abs(hostView.openGLLayer.contentsScale - expected480On1280) < 0.002)
+
+        // 720p on 1920x1080 frame -> 720 / 1080
+        hostView.setFrameSize(NSSize(width: 1920, height: 1080))
+        controller.setOptions(deinterlaceMode: .auto, audioLang: "en", aspectRatio: "auto", videoResolution: .p720)
+        let expected720On1920 = min(nativeScale, max(0.25, 720.0 / 1080.0))
+        #expect(abs(hostView.openGLLayer.contentsScale - expected720On1920) < 0.002)
+        #expect(controller.readPropertyStringSync("scale") == "bilinear")
+        #expect(controller.readPropertyStringSync("dither") == "no")
+
+        // 16:10 MacBook fullscreen (1728x1117, fitted 16:9 height = 972) with 1080p cap -> min(nativeScale, 1080 / 972)
+        hostView.setFrameSize(NSSize(width: 1728, height: 1117))
+        controller.setOptions(deinterlaceMode: .auto, audioLang: "en", aspectRatio: "auto", videoResolution: .p1080)
+        let fittedHeight16x10 = min(1117.0, 1728.0 * 9.0 / 16.0)
+        let expected1080On16x10 = min(nativeScale, max(0.25, 1080.0 / fittedHeight16x10))
+        #expect(abs(hostView.openGLLayer.contentsScale - expected1080On16x10) < 0.002)
+
+        // Verify exact mpv v0.41 defaults restored on .p1080
+        #expect(controller.readPropertyStringSync("scale") == "lanczos")
+        #expect(controller.readPropertyStringSync("cscale") == "")
+        #expect(controller.readPropertyStringSync("dscale") == "hermite")
+        #expect(controller.readPropertyStringSync("dither") == "fruit")
+        #expect(controller.readPropertyStringSync("correct-downscaling") == "yes")
+        #expect(controller.readPropertyStringSync("linear-downscaling") == "yes")
+        #expect(controller.readPropertyStringSync("sigmoid-upscaling") == "yes")
+        #expect(controller.readPropertyStringSync("hdr-compute-peak") == "auto")
+
+        // .original restores full nativeScale
+        controller.setOptions(deinterlaceMode: .auto, audioLang: "en", aspectRatio: "auto", videoResolution: .original)
+        #expect(abs(hostView.openGLLayer.contentsScale - nativeScale) < 0.002)
+    }
+
+    @Test("subs-with-matching-audio=forced suppresses matching EN subtitles while auto-selecting VI subtitles")
+    func subsWithMatchingAudioForcedPreventsEnglishCCAndSelectsVietnamese() async throws {
+        let server = try LoopbackHTTPFileServer(fileURL: try fixtureURL(named: "subs-dual.mkv"))
+        defer { server.stop() }
+
+        let controller = await makeTestController()
+        defer { controller.shutdownSync(timeoutSeconds: 3.0) }
+        #expect(controller.failedOptions.isEmpty, "Unexpected mpv option failures: \(controller.failedOptions)")
+        #expect(controller.readPropertyStringSync("subs-with-matching-audio") == "forced")
+
+        let snapshotBox = SnapshotBox()
+        let errorBox = ErrorBox()
+        controller.onSnapshot = { snapshotBox.update($0) }
+        controller.onError = { errorBox.append($0) }
+
+        // 1. English preference on audio=eng + sub=eng + sub=vie -> sid=no (no English CC auto-enabled)
+        controller.setOptions(deinterlaceMode: .auto, audioLang: "en", aspectRatio: "auto", videoResolution: .original)
+        #expect(controller.readPropertyStringSync("alang") == "en,eng")
+        #expect(controller.readPropertyStringSync("slang") == "en,eng")
+        controller.load(url: URL(string: "http://127.0.0.1:\(server.port)/subs-dual.mkv?lang=en")!)
+
+        let enLoaded = await waitUntil(timeoutSeconds: 5.0) {
+            let s = snapshotBox.latest
+            return !s.audioTracks.isEmpty && s.subtitleTracks.count == 2
+        }
+        #expect(enLoaded, "Expected audio + 2 subtitle tracks; errors: \(errorBox.errors)")
+        let enSnap = snapshotBox.latest
+        #expect(enSnap.audioTracks.first(where: \.isSelected)?.lang == "eng")
+        #expect(enSnap.subtitleTracks.allSatisfy { !$0.isSelected })
+        #expect(controller.readPropertyStringSync("sid") == "no")
+
+        controller.stop()
+        _ = await waitUntil(timeoutSeconds: 2.0) { !snapshotBox.latest.isPlaying }
+
+        // 2. Vietnamese preference on audio=eng + sub=eng + sub=vie -> audio=eng, sub=vie auto-selected
+        controller.setOptions(deinterlaceMode: .auto, audioLang: "vi", aspectRatio: "auto", videoResolution: .original)
+        #expect(controller.readPropertyStringSync("alang") == "vi,vie,en,eng")
+        #expect(controller.readPropertyStringSync("slang") == "vi,vie")
+        controller.load(url: URL(string: "http://127.0.0.1:\(server.port)/subs-dual.mkv?lang=vi")!)
+
+        let viLoaded = await waitUntil(timeoutSeconds: 5.0) {
+            let s = snapshotBox.latest
+            return !s.audioTracks.isEmpty
+                && s.subtitleTracks.contains(where: { $0.lang == "vie" && $0.isSelected })
+        }
+        #expect(viLoaded, "Expected Vietnamese subtitle to auto-select; tracks=\(snapshotBox.latest.subtitleTracks), errors=\(errorBox.errors)")
+        let viSnap = snapshotBox.latest
+        #expect(viSnap.audioTracks.first(where: \.isSelected)?.lang == "eng")
+        #expect(viSnap.subtitleTracks.first(where: \.isSelected)?.lang == "vie")
+        #expect(errorBox.errors.isEmpty)
     }
 }

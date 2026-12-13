@@ -53,6 +53,7 @@ public final class PlayerCoordinator {
     public static let supportedAspectRatios: [String] = ["auto", "16:9", "4:3"]
     public static let audioLanguageOptions: [(code: String, label: String)] = [
         ("en", "English (EN)"),
+        ("vi", "Vietnamese (VI)"),
         ("es", "Spanish (ES)"),
         ("fr", "French (FR)"),
         ("de", "German (DE)"),
@@ -84,6 +85,7 @@ public final class PlayerCoordinator {
     @ObservationIgnored private var activeUploadCap: UploadCapPreset?
     @ObservationIgnored private var activeSession: AceStreamSession?
     @ObservationIgnored private var activeSource: AceStreamSource?
+    @ObservationIgnored private var activeTitleIsCustom: Bool = false
     @ObservationIgnored private var airPlayProxy: AirPlayLANProxy?
     @ObservationIgnored private var airPlayTransitionTask: Task<Void, Never>?
     @ObservationIgnored private var currentAirPlayHLSURL: URL?
@@ -165,9 +167,22 @@ public final class PlayerCoordinator {
         self.player = MPVPlayerController(hostView: videoHost)
         self.airPlayController = AirPlayCastController()
 
-        self.bootSteps = Self.makeInitialBootSteps(for: settings.engineMode)
+        self.bootSteps = Self.makeInitialBootSteps(for: settings.engineMode, l10n: L10n(settings.appLanguage))
         wirePlayerCallbacks()
         wireAirPlayCallbacks()
+        applyPlayerOptions()
+    }
+
+    public var l10n: L10n {
+        L10n(settings.appLanguage)
+    }
+
+    public func tr(_ en: String, _ vi: String) -> String {
+        l10n(en, vi)
+    }
+
+    public var activeCanonicalKey: String? {
+        activeSource?.canonicalKey
     }
 
     private func wirePlayerCallbacks() {
@@ -203,7 +218,7 @@ public final class PlayerCoordinator {
                     // Treat EOF as finished VOD only when both stats and mpv confirm finite VOD.
                     self.teardownActiveStreamSession()
                     self.uiMode = .empty
-                    self.showTransientNotice("Playback finished")
+                    self.showTransientNotice(self.tr("Playback finished", "Đã phát xong"))
                 } else {
                     self.scheduleBoundedReconnect(.endOfFile)
                 }
@@ -250,22 +265,28 @@ public final class PlayerCoordinator {
             teardownActiveStreamSession()
             switch trigger {
             case .playbackError(let message):
-                presentError(title: "Playback Error", message: message, isRosetta: false)
+                presentError(title: tr("Playback Error", "Lỗi phát lại"), message: message, isRosetta: false)
             case .endOfFile:
                 presentError(
-                    title: "Stream Disconnected",
-                    message: "The live stream ended repeatedly and could not reconnect.",
+                    title: tr("Stream Disconnected", "Mất kết nối luồng"),
+                    message: tr(
+                        "The live stream ended repeatedly and could not reconnect.",
+                        "Luồng trực tiếp bị ngắt nhiều lần và không thể kết nối lại."
+                    ),
                     isRosetta: false
                 )
             case .postStartStaleSession:
                 presentError(
-                    title: "Stream Session Expired",
-                    message: "The engine dropped the stream session repeatedly and could not recover.",
+                    title: tr("Stream Session Expired", "Phiên luồng đã hết hạn"),
+                    message: tr(
+                        "The engine dropped the stream session repeatedly and could not recover.",
+                        "Engine đã ngắt phiên luồng nhiều lần và không thể khôi phục."
+                    ),
                     isRosetta: false
                 )
             case .postStartPollFailures(let error):
                 presentError(
-                    title: "Stream Unavailable",
+                    title: tr("Stream Unavailable", "Luồng không khả dụng"),
                     message: error.localizedDescription,
                     isRosetta: false
                 )
@@ -276,7 +297,7 @@ public final class PlayerCoordinator {
         let myGen = streamGeneration
         let attempt = reconnectBudget.attempts
         let maxAttempts = reconnectBudget.maxAttempts
-        showTransientNotice("Stream interrupted — reconnecting (\(attempt)/\(maxAttempts))…")
+        showTransientNotice(l10n.reconnecting(attempt, maxAttempts))
 
         reconnectTask = Task { @MainActor [weak self] in
             defer {
@@ -358,32 +379,6 @@ public final class PlayerCoordinator {
 
     // MARK: - Computed Display Properties
 
-    public var engineBadgeText: String {
-        switch engineState {
-        case .booting:
-            return "Booting…"
-        case .rosettaMissing:
-            return "Rosetta Needed"
-        case .error:
-            return "Engine Error"
-        case .stopped:
-            return "Standby"
-        case .ready(let url):
-            let port = url.port ?? 6878
-            let prefix: String
-            switch settings.engineMode {
-            case .bundledVM:
-                prefix = isEngineDNSDegraded ? "VM \(port) · No DNS" : "VM \(port)"
-            case .remote:
-                prefix = "Remote \(port)"
-            }
-            if let stats = currentStats, uiMode == .playing || uiMode == .booting {
-                return "\(prefix) · \(stats.peers)p"
-            }
-            return prefix
-        }
-    }
-
     private var activeUploadCapStatusSuffix: String? {
         guard settings.engineMode == .bundledVM,
               let cap = activeUploadCap,
@@ -392,9 +387,69 @@ public final class PlayerCoordinator {
             return nil
         }
         if isUploadShapingFailed {
-            return "Upload cap not applied"
+            return tr("Upload cap not applied", "Chưa áp dụng giới hạn tải lên")
         }
-        return cap.shortLabel
+        return cap.localizedShortLabel(settings.appLanguage)
+    }
+
+    /// Mode + readiness headline for menu bar status dropdown and tooltip (intentionally omits `currentStats`).
+    public var menuStatusHeadline: String {
+        switch engineState {
+        case .stopped:
+            switch settings.engineMode {
+            case .bundledVM:
+                return tr("Bundled VM · Standby", "Máy ảo tích hợp · Chờ")
+            case .remote:
+                return tr("Remote Engine · Standby", "Engine từ xa · Chờ")
+            }
+        case .booting:
+            switch settings.engineMode {
+            case .bundledVM:
+                return tr("Bundled VM · Booting…", "Máy ảo tích hợp · Đang khởi động…")
+            case .remote:
+                return tr("Remote Engine · Connecting…", "Engine từ xa · Đang kết nối…")
+            }
+        case .ready:
+            switch settings.engineMode {
+            case .bundledVM:
+                if isEngineDNSDegraded {
+                    return tr("Bundled Engine · DNS Unavailable", "Engine tích hợp · Lỗi DNS")
+                }
+                return tr("Bundled Engine · Ready", "Engine tích hợp · Sẵn sàng")
+            case .remote:
+                return tr("Remote Engine · Ready", "Engine từ xa · Sẵn sàng")
+            }
+        case .rosettaMissing:
+            return tr("Rosetta Required", "Cần cài Rosetta")
+        case .error(let msg):
+            return "\(tr("Engine Error", "Lỗi Engine")) · \(msg)"
+        }
+    }
+
+    public var menuEndpointDetail: String {
+        let endpoint: String
+        if case .ready(let url) = engineState {
+            endpoint = Self.formatEndpoint(url)
+        } else if let url = engineBaseURL {
+            endpoint = Self.formatEndpoint(url)
+        } else if case .remote(let host, let port) = settings.engineMode {
+            endpoint = "\(host):\(port)"
+        } else {
+            endpoint = tr("Local microVM", "MicroVM cục bộ")
+        }
+
+        var parts = [endpoint]
+        if case .ready = engineState {
+            if hasActiveSession {
+                parts.append(l10n.peers(currentStats?.peers ?? 0))
+            } else {
+                parts.append(l10n.activeCount(0))
+            }
+        }
+        if let suffix = activeUploadCapStatusSuffix {
+            parts.append(suffix)
+        }
+        return parts.joined(separator: " · ")
     }
 
     public var engineStateLabel: String {
@@ -402,42 +457,45 @@ public final class PlayerCoordinator {
         case .stopped:
             switch settings.engineMode {
             case .bundledVM:
-                return "Bundled VM · Standby"
+                return tr("Bundled VM · Standby", "Máy ảo tích hợp · Chờ")
             case .remote(let host, let port):
-                return "Remote Engine · \(host):\(port) · Standby"
+                return "\(tr("Remote Engine", "Engine từ xa")) · \(host):\(port) · \(tr("Standby", "Chờ"))"
             }
         case .booting:
             switch settings.engineMode {
             case .bundledVM:
+                let base = tr("Bundled VM · Booting…", "Máy ảo tích hợp · Đang khởi động…")
                 if let suffix = activeUploadCapStatusSuffix {
-                    return "Bundled VM · Booting… · \(suffix)"
+                    return "\(base) · \(suffix)"
                 }
-                return "Bundled VM · Booting…"
+                return base
             case .remote(let host, let port):
-                return "Connecting to \(host):\(port)…"
+                return tr("Connecting to \(host):\(port)…", "Đang kết nối tới \(host):\(port)…")
             }
         case .ready(let url):
             let endpoint = Self.formatEndpoint(url)
-            let activeText = hasActiveSession ? "\(currentStats?.peers ?? 0) peers" : "0 active"
+            let activeText = hasActiveSession
+                ? l10n.peers(currentStats?.peers ?? 0)
+                : l10n.activeCount(0)
             switch settings.engineMode {
             case .bundledVM:
                 let base: String
                 if isEngineDNSDegraded {
-                    base = "Engine ready · DNS unavailable · \(endpoint)"
+                    base = "\(tr("Engine ready · DNS unavailable", "Engine sẵn sàng · Lỗi DNS")) · \(endpoint)"
                 } else {
-                    base = "Bundled Engine Ready · \(endpoint) · \(activeText)"
+                    base = "\(tr("Bundled Engine Ready", "Engine tích hợp sẵn sàng")) · \(endpoint) · \(activeText)"
                 }
                 if let suffix = activeUploadCapStatusSuffix {
                     return "\(base) · \(suffix)"
                 }
                 return base
             case .remote:
-                return "Remote Engine Ready · \(endpoint) · \(activeText)"
+                return "\(tr("Remote Engine Ready", "Engine từ xa sẵn sàng")) · \(endpoint) · \(activeText)"
             }
         case .rosettaMissing:
-            return "Rosetta Required for Bundled VM"
+            return tr("Rosetta Required for Bundled VM", "Cần cài Rosetta cho máy ảo tích hợp")
         case .error(let msg):
-            return "Engine Error · \(msg)"
+            return "\(tr("Engine Error", "Lỗi Engine")) · \(msg)"
         }
     }
 
@@ -487,9 +545,9 @@ public final class PlayerCoordinator {
 
     public var telemetryPillText: String {
         guard let stats = currentStats else {
-            return "0 peers · ↓ 0.0 MB/s · ↑ 0.0 MB/s"
+            return "\(l10n.peers(0)) · ↓ 0.0 MB/s · ↑ 0.0 MB/s"
         }
-        return "\(stats.peers) peers · ↓ \(Self.formatSpeed(kbPerSec: stats.speedDownKBps)) · ↑ \(Self.formatSpeed(kbPerSec: stats.speedUpKBps))"
+        return "\(l10n.peers(stats.peers)) · ↓ \(Self.formatSpeed(kbPerSec: stats.speedDownKBps)) · ↑ \(Self.formatSpeed(kbPerSec: stats.speedUpKBps))"
     }
 
     // MARK: - Startup (F1 + E8)
@@ -529,7 +587,7 @@ public final class PlayerCoordinator {
     public func installRosetta() {
         guard !isInstallingRosetta else { return }
         isInstallingRosetta = true
-        showTransientNotice("Installing Rosetta for Linux VM…")
+        showTransientNotice(tr("Installing Rosetta for Linux VM…", "Đang cài đặt Rosetta cho máy ảo Linux…"))
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -539,7 +597,10 @@ public final class PlayerCoordinator {
                 self.isRosettaMissing = false
                 self.errorIsRosettaMissing = false
                 self.engineState = .stopped
-                self.showTransientNotice("Rosetta installed — starting Bundled Engine VM")
+                self.showTransientNotice(self.tr(
+                    "Rosetta installed — starting Bundled Engine VM",
+                    "Đã cài Rosetta — đang khởi động máy ảo Engine"
+                ))
                 if self.activeSource != nil {
                     self.retryCurrentStream()
                 } else {
@@ -549,7 +610,10 @@ public final class PlayerCoordinator {
             } catch {
                 self.isRosettaMissing = true
                 self.engineState = .rosettaMissing
-                self.showTransientNotice("Rosetta installation did not complete: \(error.localizedDescription). You can switch to Remote Engine in Settings.")
+                self.showTransientNotice(self.tr(
+                    "Rosetta installation did not complete: \(error.localizedDescription). You can switch to Remote Engine in Settings.",
+                    "Cài đặt Rosetta chưa hoàn tất: \(error.localizedDescription). Bạn có thể chuyển sang Engine từ xa trong Cài đặt."
+                ))
             }
         }
     }
@@ -585,24 +649,79 @@ public final class PlayerCoordinator {
         }
     }
 
+    public func renameChannel(id: UUID, newTitle: String) {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if let matching = (favorites + recents).first(where: { $0.id == id }),
+           matching.source.canonicalKey == activeSource?.canonicalKey
+        {
+            activeChannelTitle = trimmed
+            activeTitleIsCustom = true
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await self.channelStore.rename(id: id, title: trimmed)
+            await self.refreshChannels()
+        }
+    }
+
+    public func renameActiveStream(newTitle: String) {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let source = activeSource else { return }
+        activeChannelTitle = trimmed
+        activeTitleIsCustom = true
+        let rawInput = activeSourceString
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await self.channelStore.upsertCustomTitle(
+                title: trimmed,
+                source: source,
+                rawInput: rawInput
+            )
+            await self.refreshChannels()
+        }
+    }
+
+    private func savedCustomTitle(for source: AceStreamSource) -> String? {
+        let key = source.canonicalKey
+        return (favorites + recents)
+            .first(where: { $0.source.canonicalKey == key && $0.hasCustomTitle })?
+            .title
+    }
+
     // MARK: - Playback Entry Points (E14)
 
     public func play(rawInput: String, preferredTitle: String? = nil) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            showTransientNotice("Clipboard or input is empty")
+            showTransientNotice(tr("Clipboard or input is empty", "Bộ nhớ tạm hoặc ô nhập đang trống"))
             return
         }
 
+        let trimmedPreferred = preferredTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let source = try AceLinkParser.parse(trimmed)
-            let resolvedTitle = preferredTitle ?? Self.deriveTitle(for: source, rawInput: trimmed)
-            startPlayback(source: source, rawInput: trimmed, title: resolvedTitle)
+            let resolvedTitle: String
+            let isCustom: Bool
+            if let custom = trimmedPreferred, !custom.isEmpty {
+                resolvedTitle = custom
+                isCustom = true
+            } else if let saved = savedCustomTitle(for: source) {
+                resolvedTitle = saved
+                isCustom = true
+            } else {
+                resolvedTitle = Self.deriveTitle(for: source, rawInput: trimmed)
+                isCustom = false
+            }
+            startPlayback(source: source, rawInput: trimmed, title: resolvedTitle, isCustomTitle: isCustom)
         } catch {
             activeSourceString = trimmed
-            activeChannelTitle = preferredTitle ?? "Invalid Stream Link"
+            activeChannelTitle = trimmedPreferred.flatMap { $0.isEmpty ? nil : $0 } ?? tr("Invalid Stream Link", "Liên kết không hợp lệ")
             presentError(
-                title: "Could Not Parse Stream Link",
+                title: tr("Could Not Parse Stream Link", "Không thể phân tích liên kết"),
                 message: error.localizedDescription,
                 isRosetta: false
             )
@@ -614,21 +733,39 @@ public final class PlayerCoordinator {
             let ext = url.pathExtension.lowercased()
             guard ext == "acelive" else {
                 presentError(
-                    title: "Unsupported File",
-                    message: "Drop an .acelive transport file or paste an acestream:// link.",
+                    title: tr("Unsupported File", "Tệp không được hỗ trợ"),
+                    message: tr(
+                        "Drop an .acelive transport file or paste an acestream:// link.",
+                        "Hãy kéo thả tệp .acelive hoặc dán liên kết acestream://."
+                    ),
                     isRosetta: false
                 )
                 return
             }
-            let title = url.deletingPathExtension().lastPathComponent
-            startPlayback(source: .localFile(url), rawInput: url.path, title: title.isEmpty ? url.lastPathComponent : title)
+            let source = AceStreamSource.localFile(url)
+            let resolvedTitle: String
+            let isCustom: Bool
+            if let saved = savedCustomTitle(for: source) {
+                resolvedTitle = saved
+                isCustom = true
+            } else {
+                let fallback = url.deletingPathExtension().lastPathComponent
+                resolvedTitle = fallback.isEmpty ? url.lastPathComponent : fallback
+                isCustom = false
+            }
+            startPlayback(source: source, rawInput: url.path, title: resolvedTitle, isCustomTitle: isCustom)
         } else {
             play(rawInput: url.absoluteString)
         }
     }
 
     public func play(channel: ChannelRecord) {
-        startPlayback(source: channel.source, rawInput: channel.rawInput, title: channel.title)
+        startPlayback(
+            source: channel.source,
+            rawInput: channel.rawInput,
+            title: channel.title,
+            isCustomTitle: channel.hasCustomTitle
+        )
     }
 
     public func pasteAndPlayFromClipboard() {
@@ -644,7 +781,7 @@ public final class PlayerCoordinator {
             onRequestShowWindow?()
             play(rawInput: text)
         } else {
-            showTransientNotice("Clipboard does not contain an Ace Stream link")
+            showTransientNotice(tr("Clipboard does not contain an Ace Stream link", "Bộ nhớ tạm không chứa liên kết Ace Stream"))
         }
     }
 
@@ -659,7 +796,7 @@ public final class PlayerCoordinator {
     ) {
         guard let source = activeSource else {
             if !activeSourceString.isEmpty {
-                play(rawInput: activeSourceString, preferredTitle: activeChannelTitle.isEmpty ? nil : activeChannelTitle)
+                play(rawInput: activeSourceString, preferredTitle: activeTitleIsCustom ? activeChannelTitle : nil)
             }
             return
         }
@@ -667,6 +804,7 @@ public final class PlayerCoordinator {
             source: source,
             rawInput: activeSourceString,
             title: activeChannelTitle.isEmpty ? Self.deriveTitle(for: source, rawInput: activeSourceString) : activeChannelTitle,
+            isCustomTitle: activeTitleIsCustom,
             resetVMRecovery: resetVMRecovery,
             resetReconnectBudget: resetReconnectBudget,
             showWindow: showWindow
@@ -710,6 +848,7 @@ public final class PlayerCoordinator {
         source: AceStreamSource,
         rawInput: String,
         title: String,
+        isCustomTitle: Bool = false,
         resetVMRecovery: Bool = true,
         resetReconnectBudget: Bool = true,
         showWindow: Bool = true
@@ -763,10 +902,11 @@ public final class PlayerCoordinator {
         activeSource = source
         activeSourceString = rawInput
         activeChannelTitle = title
+        activeTitleIsCustom = isCustomTitle
         errorIsRosettaMissing = false
 
-        bootSteps = Self.makeInitialBootSteps(for: settings.engineMode)
-        bootProgressText = "Preparing engine…"
+        bootSteps = Self.makeInitialBootSteps(for: settings.engineMode, l10n: l10n)
+        bootProgressText = tr("Preparing engine…", "Đang chuẩn bị engine…")
         bootProgressFraction = nil
         uiMode = .booting
 
@@ -782,8 +922,7 @@ public final class PlayerCoordinator {
             await self.runStreamPipeline(
                 generation: myGen,
                 source: source,
-                rawInput: rawInput,
-                title: title
+                rawInput: rawInput
             )
         }
     }
@@ -791,12 +930,17 @@ public final class PlayerCoordinator {
     private func runStreamPipeline(
         generation myGen: UInt64,
         source: AceStreamSource,
-        rawInput: String,
-        title: String
+        rawInput: String
     ) async {
         do {
             // 3. Ensure engine is started
-            updateBootStep(index: 0, status: .active, detail: settings.engineMode == .bundledVM ? "Starting bundled microVM…" : "Connecting…")
+            updateBootStep(
+                index: 0,
+                status: .active,
+                detail: settings.engineMode == .bundledVM
+                    ? tr("Starting bundled microVM…", "Đang khởi động microVM tích hợp…")
+                    : tr("Connecting…", "Đang kết nối…")
+            )
             let (client, baseURL) = try await ensureEngineRunning(generation: myGen)
             guard myGen == streamGeneration, !Task.isCancelled else { return }
 
@@ -804,13 +948,15 @@ public final class PlayerCoordinator {
             updateBootStep(
                 index: 0,
                 title: settings.engineMode == .bundledVM
-                    ? (isEngineDNSDegraded ? "Engine VM ready (DNS unavailable)" : "Engine VM ready")
-                    : "Remote Engine ready",
+                    ? (isEngineDNSDegraded
+                        ? tr("Engine VM ready (DNS unavailable)", "Máy ảo Engine sẵn sàng (Lỗi DNS)")
+                        : tr("Engine VM ready", "Máy ảo Engine sẵn sàng"))
+                    : tr("Remote Engine ready", "Engine từ xa sẵn sàng"),
                 status: .done,
                 detail: endpoint
             )
-            updateBootStep(index: 1, status: .active, detail: "Requesting stream session…")
-            bootProgressText = "Connecting to P2P swarm…"
+            updateBootStep(index: 1, status: .active, detail: tr("Requesting stream session…", "Đang yêu cầu phiên luồng…"))
+            bootProgressText = tr("Connecting to P2P swarm…", "Đang kết nối mạng P2P…")
 
             // 4. Generate fresh pid & startStream (or startHLSStream when AirPlay is already active)
             let pid = UUID().uuidString
@@ -869,28 +1015,28 @@ public final class PlayerCoordinator {
                         if stats.peers > 0 || stats.status == .dl {
                             updateBootStep(
                                 index: 1,
-                                title: "Connected to P2P swarm (\(stats.peers) peers)",
+                                title: "\(tr("Connected to P2P swarm", "Đã kết nối mạng P2P")) (\(l10n.peers(stats.peers)))",
                                 status: .done,
                                 detail: nil
                             )
                         } else {
                             updateBootStep(
                                 index: 1,
-                                title: "Connecting to P2P swarm (\(stats.peers) peers)",
+                                title: "\(tr("Connecting to P2P swarm", "Đang kết nối mạng P2P")) (\(l10n.peers(stats.peers)))",
                                 status: .active,
-                                detail: "Searching peers…"
+                                detail: tr("Searching peers…", "Đang tìm nguồn…")
                             )
                         }
 
                         if stats.status == .dl {
                             updateBootStep(
                                 index: 2,
-                                title: "Pre-buffering complete",
+                                title: tr("Pre-buffering complete", "Đã nạp bộ đệm xong"),
                                 status: .done,
                                 detail: downStr
                             )
                             bootProgressFraction = 1.0
-                            bootProgressText = "Ready · \(downStr)"
+                            bootProgressText = "\(tr("Ready", "Sẵn sàng")) · \(downStr)"
 
                             // 6. Wait until stats.status == .dl BEFORE starting local mpv or AirPlay playback
                             if airPlayController.isExternalPlaybackActive || isAirPlayActive {
@@ -918,23 +1064,22 @@ public final class PlayerCoordinator {
                                 airPlayController.setVolume(playbackSnapshot.volume, muted: playbackSnapshot.isMuted)
                                 airPlayController.startCasting(hlsURL: lanHLSURL)
                             } else {
-                                player.setOptions(
-                                    deinterlaceMode: settings.deinterlaceMode,
-                                    audioLang: settings.defaultAudioLang,
-                                    aspectRatio: playbackSnapshot.aspectRatio
-                                )
+                                applyPlayerOptions()
                                 player.load(url: currentSession.playbackURL)
                                 airPlayController.armStandby()
                             }
                             uiMode = .playing
                             hasStartedPlayback = true
 
+                            let currentTitle = self.activeChannelTitle
+                            let isCustomTitle = self.activeTitleIsCustom
                             Task { @MainActor [weak self] in
                                 guard let self else { return }
                                 try? await self.channelStore.recordPlay(
-                                    title: title,
+                                    title: currentTitle,
                                     source: source,
-                                    rawInput: rawInput
+                                    rawInput: rawInput,
+                                    isCustomTitle: isCustomTitle
                                 )
                                 await self.refreshChannels()
                             }
@@ -944,11 +1089,11 @@ public final class PlayerCoordinator {
                             let detail = pct > 0 ? "\(pct)% · ↓ \(downStr)" : "↓ \(downStr)"
                             updateBootStep(
                                 index: 2,
-                                title: "Pre-buffering stream…",
+                                title: tr("Pre-buffering stream…", "Đang nạp bộ đệm…"),
                                 status: .active,
                                 detail: detail
                             )
-                            bootProgressText = "Pre-buffering… \(detail)"
+                            bootProgressText = "\(tr("Pre-buffering…", "Đang nạp bộ đệm…")) \(detail)"
                         }
                     }
                 } catch AceEngineError.staleSession {
@@ -1001,7 +1146,10 @@ public final class PlayerCoordinator {
             isEngineDNSDegraded = false
             isUploadShapingFailed = false
             pendingUploadCapRestart = false
-            showTransientNotice("Engine VM disconnected — rebooting automatically…")
+            showTransientNotice(tr(
+                "Engine VM disconnected — rebooting automatically…",
+                "Máy ảo Engine mất kết nối — đang tự khởi động lại…"
+            ))
             retryCurrentStream(resetVMRecovery: false, resetReconnectBudget: false, showWindow: false)
             return
         }
@@ -1012,16 +1160,22 @@ public final class PlayerCoordinator {
                 isRosettaMissing = true
                 engineState = .rosettaMissing
                 presentError(
-                    title: "Rosetta Required",
-                    message: "AcePlay needs Apple Rosetta to run the bundled x86_64 Ace Stream engine inside the Linux microVM. Click Install Rosetta below, or switch to a Remote Engine.",
+                    title: tr("Rosetta Required", "Cần cài Rosetta"),
+                    message: tr(
+                        "AcePlay needs Apple Rosetta to run the bundled x86_64 Ace Stream engine inside the Linux microVM. Click Install Rosetta below, or switch to a Remote Engine.",
+                        "AcePlay cần Apple Rosetta để chạy Ace Stream engine x86_64 tích hợp trong Linux microVM. Nhấn Cài đặt Rosetta bên dưới hoặc chuyển sang Engine từ xa."
+                    ),
                     isRosetta: true
                 )
                 return
             case .rosettaUnsupported:
                 engineState = .error("Rosetta unsupported")
                 presentError(
-                    title: "Bundled VM Unsupported",
-                    message: "This Mac does not support Rosetta Linux virtualization. Switch to Remote Engine mode in Settings.",
+                    title: tr("Bundled VM Unsupported", "Không hỗ trợ máy ảo tích hợp"),
+                    message: tr(
+                        "This Mac does not support Rosetta Linux virtualization. Switch to Remote Engine mode in Settings.",
+                        "Máy Mac này không hỗ trợ ảo hóa Rosetta Linux. Hãy chuyển sang chế độ Engine từ xa trong Cài đặt."
+                    ),
                     isRosetta: false
                 )
                 return
@@ -1031,23 +1185,31 @@ public final class PlayerCoordinator {
                 }
                 engineState = .error("VM boot timed out")
                 presentError(
-                    title: "Engine VM Boot Timed Out",
-                    message: "The bundled engine microVM did not become healthy in time. Inspect the serial log or restart the VM.",
+                    title: tr("Engine VM Boot Timed Out", "Khởi động máy ảo Engine quá hạn"),
+                    message: tr(
+                        "The bundled engine microVM did not become healthy in time. Inspect the serial log or restart the VM.",
+                        "MicroVM tích hợp không sẵn sàng kịp thời gian. Hãy xem nhật ký hoặc khởi động lại máy ảo."
+                    ),
                     isRosetta: false
                 )
                 return
             case .assetsMissing(let detail):
                 engineState = .error("VM assets missing")
                 presentError(
-                    title: "Bundled VM Assets Missing",
-                    message: detail.isEmpty ? "The VM kernel and initramfs were not found. Build VM assets or switch to Remote Engine." : detail,
+                    title: tr("Bundled VM Assets Missing", "Thiếu tệp máy ảo tích hợp"),
+                    message: detail.isEmpty
+                        ? tr(
+                            "The VM kernel and initramfs were not found. Build VM assets or switch to Remote Engine.",
+                            "Không tìm thấy nhân VM và initramfs. Hãy tạo tệp máy ảo hoặc chuyển sang Engine từ xa."
+                        )
+                        : detail,
                     isRosetta: false
                 )
                 return
             case .healthCheckFailed(let detail):
                 engineState = .error("Health check failed")
                 presentError(
-                    title: "Engine Health Check Failed",
+                    title: tr("Engine Health Check Failed", "Kiểm tra Engine thất bại"),
                     message: detail,
                     isRosetta: false
                 )
@@ -1055,7 +1217,7 @@ public final class PlayerCoordinator {
             case .invalidRemoteHost(let detail):
                 engineState = .error("Invalid remote host")
                 presentError(
-                    title: "Invalid Remote Engine Host",
+                    title: tr("Invalid Remote Engine Host", "Địa chỉ Engine từ xa không hợp lệ"),
                     message: detail,
                     isRosetta: false
                 )
@@ -1063,7 +1225,7 @@ public final class PlayerCoordinator {
             case .bridgeFailed(let detail):
                 engineState = .error("Bridge failed")
                 presentError(
-                    title: "Local Engine Bridge Failed",
+                    title: tr("Local Engine Bridge Failed", "Cầu nối Engine cục bộ thất bại"),
                     message: detail,
                     isRosetta: false
                 )
@@ -1072,7 +1234,7 @@ public final class PlayerCoordinator {
         }
 
         presentError(
-            title: "Stream Unavailable",
+            title: tr("Stream Unavailable", "Luồng không khả dụng"),
             message: error.localizedDescription,
             isRosetta: false
         )
@@ -1203,7 +1365,7 @@ public final class PlayerCoordinator {
             engineClient = client
             engineState = .ready(url)
             if isUploadShapingFailed {
-                showTransientNotice("Upload cap not applied")
+                showTransientNotice(tr("Upload cap not applied", "Chưa áp dụng giới hạn tải lên"))
             }
             if let generation, generation != streamGeneration {
                 throw CancellationError()
@@ -1302,7 +1464,7 @@ public final class PlayerCoordinator {
         pendingUploadCapRestart = false
         engineState = .booting
 
-        showTransientNotice("Restarting Engine…")
+        showTransientNotice(tr("Restarting Engine…", "Đang khởi động lại Engine…"))
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1341,7 +1503,10 @@ public final class PlayerCoordinator {
                 _ = try await client.version()
             } catch {
                 guard currentGen == self.streamGeneration, !Task.isCancelled else { return }
-                self.showTransientNotice("Engine unresponsive after wake — restarting…")
+                self.showTransientNotice(self.tr(
+                    "Engine unresponsive after wake — restarting…",
+                    "Engine không phản hồi sau khi thức dậy — đang khởi động lại…"
+                ))
                 self.restartEngine(retryStreamAfter: self.activeSession != nil, showWindow: false)
                 return
             }
@@ -1371,7 +1536,10 @@ public final class PlayerCoordinator {
             }
 
             guard currentGen == self.streamGeneration, !Task.isCancelled else { return }
-            self.showTransientNotice("Stream stalled after wake — recovering…")
+            self.showTransientNotice(self.tr(
+                "Stream stalled after wake — recovering…",
+                "Luồng bị đứng sau khi thức dậy — đang khôi phục…"
+            ))
             self.retryCurrentStream(showWindow: false)
         }
     }
@@ -1380,7 +1548,7 @@ public final class PlayerCoordinator {
 
     public func openActiveStreamInVLC() {
         guard let session = activeSession else {
-            showTransientNotice("No active stream to hand off to VLC")
+            showTransientNotice(tr("No active stream to hand off to VLC", "Không có luồng đang phát để mở bằng VLC"))
             return
         }
 
@@ -1391,7 +1559,10 @@ public final class PlayerCoordinator {
 
         do {
             try ExternalPlayerLauncher.openInVLC(url: session.playbackURL)
-            showTransientNotice("Opened in VLC — keep AcePlay open while watching")
+            showTransientNotice(tr(
+                "Opened in VLC — keep AcePlay open while watching",
+                "Đã mở bằng VLC — giữ AcePlay chạy trong khi xem"
+            ))
         } catch {
             showTransientNotice(error.localizedDescription)
         }
@@ -1511,7 +1682,9 @@ public final class PlayerCoordinator {
                     guard myGen == self.streamGeneration, !Task.isCancelled, self.isAirPlayActive else {
                         return
                     }
-                    self.fallbackFromAirPlayToLocal(notice: "AirPlay failed — \(error.localizedDescription)")
+                    self.fallbackFromAirPlayToLocal(
+                        notice: "\(self.tr("AirPlay failed", "AirPlay thất bại")) — \(error.localizedDescription)"
+                    )
                 }
             }
         } else {
@@ -1526,7 +1699,10 @@ public final class PlayerCoordinator {
 
     private func handleAirPlayPlaybackFailed() {
         guard isAirPlayActive, uiMode == .playing else { return }
-        fallbackFromAirPlayToLocal(notice: "AirPlay failed — check Local Network / Firewall settings")
+        fallbackFromAirPlayToLocal(notice: tr(
+            "AirPlay failed — check Local Network / Firewall settings",
+            "AirPlay thất bại — hãy kiểm tra Mạng cục bộ / Tường lửa"
+        ))
     }
 
     private func fallbackFromAirPlayToLocal(notice: String?) {
@@ -1561,11 +1737,7 @@ public final class PlayerCoordinator {
                     }
                     self.activeSession = mpvSession
                     self.stopAirPlayCastingAndProxy(rearmStandby: true, cancelTransitionTask: false)
-                    self.player.setOptions(
-                        deinterlaceMode: self.settings.deinterlaceMode,
-                        audioLang: self.settings.defaultAudioLang,
-                        aspectRatio: self.playbackSnapshot.aspectRatio
-                    )
+                    self.applyPlayerOptions()
                     self.player.load(url: mpvSession.playbackURL)
                     if let notice {
                         self.showTransientNotice(notice)
@@ -1608,7 +1780,10 @@ public final class PlayerCoordinator {
                 currentAirPlayHLSURL = lanHLSURL
                 airPlayController.startCasting(hlsURL: lanHLSURL)
             } else {
-                fallbackFromAirPlayToLocal(notice: "AirPlay failed — check Local Network / Firewall settings")
+                fallbackFromAirPlayToLocal(notice: tr(
+            "AirPlay failed — check Local Network / Firewall settings",
+            "AirPlay thất bại — hãy kiểm tra Mạng cục bộ / Tường lửa"
+        ))
             }
         } else {
             player.load(url: session.playbackURL)
@@ -1679,6 +1854,24 @@ public final class PlayerCoordinator {
         isTrackPopoverOpen = false
     }
 
+    private func applyPlayerOptions(aspectRatio: String? = nil) {
+        player.setOptions(
+            deinterlaceMode: settings.deinterlaceMode,
+            audioLang: settings.defaultAudioLang,
+            aspectRatio: aspectRatio ?? playbackSnapshot.aspectRatio,
+            videoResolution: settings.videoResolution
+        )
+    }
+
+    public func cycleVideoResolution() {
+        let presets = VideoResolutionPreset.allCases
+        let currentIndex = presets.firstIndex(of: settings.videoResolution) ?? 0
+        let next = presets[(currentIndex + 1) % presets.count]
+        var updated = settings
+        updated.videoResolution = next
+        saveSettings(updated, restartEngineIfModeChanged: false)
+    }
+
     public func cycleAspectRatio() {
         let list = Self.supportedAspectRatios
         let currentIndex = list.firstIndex(of: playbackSnapshot.aspectRatio) ?? 0
@@ -1687,16 +1880,16 @@ public final class PlayerCoordinator {
     }
 
     public func setAspectRatio(_ ratio: String) {
-        player.setOptions(
-            deinterlaceMode: settings.deinterlaceMode,
-            audioLang: settings.defaultAudioLang,
-            aspectRatio: ratio
-        )
+        applyPlayerOptions(aspectRatio: ratio)
     }
 
     public func toggleFloatOnTop() {
         isFloatOnTop.toggle()
-        showTransientNotice(isFloatOnTop ? "Pinned above other windows" : "Float on Top disabled")
+        showTransientNotice(
+            isFloatOnTop
+                ? tr("Pinned above other windows", "Đã ghim trên các cửa sổ khác")
+                : tr("Float on Top disabled", "Đã tắt ghim cửa sổ")
+        )
     }
 
     public func toggleFullscreen() {
@@ -1711,14 +1904,10 @@ public final class PlayerCoordinator {
         do {
             try settings.save()
         } catch {
-            showTransientNotice("Could not persist settings: \(error.localizedDescription)")
+            showTransientNotice("\(tr("Could not persist settings", "Không thể lưu cài đặt")): \(error.localizedDescription)")
         }
 
-        player.setOptions(
-            deinterlaceMode: settings.deinterlaceMode,
-            audioLang: settings.defaultAudioLang,
-            aspectRatio: playbackSnapshot.aspectRatio
-        )
+        applyPlayerOptions()
 
         if modeChanged && restartEngineIfModeChanged {
             pendingUploadCapRestart = false
@@ -1777,9 +1966,12 @@ public final class PlayerCoordinator {
                     at: appURL,
                     toOpenURLsWithScheme: "acestream"
                 )
-                self.defaultHandlerStatus = "AcePlay is now the default handler for acestream://"
+                self.defaultHandlerStatus = self.tr(
+                    "AcePlay is now the default handler for acestream://",
+                    "AcePlay đã là ứng dụng mặc định cho acestream://"
+                )
             } catch {
-                self.defaultHandlerStatus = "Could not set default handler: \(error.localizedDescription)"
+                self.defaultHandlerStatus = "\(self.tr("Could not set default handler", "Không thể đặt làm ứng dụng mặc định")): \(error.localizedDescription)"
             }
         }
     }
@@ -1871,12 +2063,14 @@ public final class PlayerCoordinator {
         bootSteps[index].detail = detail
     }
 
-    private static func makeInitialBootSteps(for mode: EngineMode) -> [BootStep] {
-        let step1Title = mode == .bundledVM ? "Engine VM ready" : "Remote Engine ready"
+    private static func makeInitialBootSteps(for mode: EngineMode, l10n: L10n) -> [BootStep] {
+        let step1Title = mode == .bundledVM
+            ? l10n("Engine VM ready", "Máy ảo Engine sẵn sàng")
+            : l10n("Remote Engine ready", "Engine từ xa sẵn sàng")
         return [
             BootStep(id: 0, title: step1Title, status: .active),
-            BootStep(id: 1, title: "Connect to P2P swarm", status: .pending),
-            BootStep(id: 2, title: "Pre-buffer stream", status: .pending),
+            BootStep(id: 1, title: l10n("Connect to P2P swarm", "Kết nối mạng P2P"), status: .pending),
+            BootStep(id: 2, title: l10n("Pre-buffer stream", "Nạp bộ đệm luồng"), status: .pending),
         ]
     }
 

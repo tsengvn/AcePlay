@@ -4,17 +4,26 @@ import SwiftUI
 struct StateOverlaysView: View {
     @Bindable var coordinator: PlayerCoordinator
     @State private var isLogExpanded: Bool = false
+    @State private var isEditingTitle: Bool = false
+    @State private var titleDraft: String = ""
 
     var body: some View {
-        switch coordinator.uiMode {
-        case .booting:
-            bootingCard
-        case .empty:
-            emptyReadyCard
-        case .error:
-            errorCard
-        case .playing:
-            EmptyView()
+        Group {
+            switch coordinator.uiMode {
+            case .booting:
+                bootingCard
+            case .empty:
+                emptyReadyCard
+            case .error:
+                errorCard
+            case .playing:
+                EmptyView()
+            }
+        }
+        .onChange(of: coordinator.uiMode) { _, newMode in
+            if newMode != .booting {
+                isEditingTitle = false
+            }
         }
     }
 
@@ -24,10 +33,38 @@ struct StateOverlaysView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Starting \(coordinator.activeChannelTitle)")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
+                    if isEditingTitle {
+                        InlineTitleEditor(
+                            text: $titleDraft,
+                            placeholder: coordinator.tr("Stream name", "Tên luồng"),
+                            onCommit: {
+                                coordinator.renameActiveStream(newTitle: titleDraft)
+                                isEditingTitle = false
+                            },
+                            onCancel: {
+                                isEditingTitle = false
+                            }
+                        )
+                    } else {
+                        HStack(spacing: 6) {
+                            Text(coordinator.l10n.starting(coordinator.activeChannelTitle))
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+
+                            Button {
+                                titleDraft = coordinator.activeChannelTitle
+                                isEditingTitle = true
+                            } label: {
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.white.opacity(0.6))
+                                    .frame(width: 20, height: 20)
+                            }
+                            .buttonStyle(.plain)
+                            .help(coordinator.tr("Rename stream", "Đổi tên luồng"))
+                        }
+                    }
 
                     if !coordinator.activeSourceString.isEmpty {
                         Text(coordinator.activeSourceString)
@@ -40,7 +77,7 @@ struct StateOverlaysView: View {
 
                 Spacer(minLength: 8)
 
-                Text("Booting")
+                Text(coordinator.tr("Booting", "Đang khởi động"))
                     .font(.system(size: 10, weight: .semibold))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
@@ -85,7 +122,7 @@ struct StateOverlaysView: View {
             }
 
             if !coordinator.bootLogTail.isEmpty {
-                DisclosureGroup("VM Serial Log", isExpanded: $isLogExpanded) {
+                DisclosureGroup(coordinator.tr("VM Serial Log", "Nhật ký máy ảo"), isExpanded: $isLogExpanded) {
                     ScrollView {
                         Text(coordinator.bootLogTail)
                             .font(.system(size: 10, design: .monospaced))
@@ -104,7 +141,7 @@ struct StateOverlaysView: View {
 
             HStack {
                 Spacer()
-                glassButton("Cancel", isPrimary: false) {
+                glassButton(coordinator.tr("Cancel", "Huỷ"), isPrimary: false) {
                     coordinator.cancelCurrentStream()
                 }
             }
@@ -121,12 +158,15 @@ struct StateOverlaysView: View {
                     .font(.system(size: 20))
                     .foregroundStyle(.white.opacity(0.85))
 
-                Text("Paste acestream:// ID or drop .acelive file")
+                Text(coordinator.tr("Paste acestream:// ID or drop .acelive file", "Dán mã acestream:// hoặc kéo thả tệp .acelive"))
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
 
-                Text("Press ⌘V anywhere to Paste & Play, or ⌘K to open Quick Switcher")
+                Text(coordinator.tr(
+                    "Press ⌘V anywhere to Paste & Play, or ⌘K to open Quick Switcher",
+                    "Nhấn ⌘V bất kỳ đâu để Dán & Phát, hoặc ⌘K để mở Chuyển nhanh"
+                ))
                     .font(.system(size: 11.5))
                     .foregroundStyle(Color(red: 152 / 255, green: 160 / 255, blue: 179 / 255))
                     .multilineTextAlignment(.center)
@@ -155,20 +195,25 @@ struct StateOverlaysView: View {
             // Explicit Rosetta CTA when missing (E8 / F1)
             if coordinator.isRosettaMissing {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Rosetta is required for the bundled Linux engine VM.")
+                    Text(coordinator.tr(
+                        "Rosetta is required for the bundled Linux engine VM.",
+                        "Cần cài Rosetta để chạy máy ảo Linux engine tích hợp."
+                    ))
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.orange)
 
                     HStack(spacing: 8) {
                         glassButton(
-                            coordinator.isInstallingRosetta ? "Installing Rosetta…" : "Install Rosetta",
+                            coordinator.isInstallingRosetta
+                                ? coordinator.tr("Installing Rosetta…", "Đang cài Rosetta…")
+                                : coordinator.tr("Install Rosetta", "Cài đặt Rosetta"),
                             isPrimary: true
                         ) {
                             coordinator.installRosetta()
                         }
                         .disabled(coordinator.isInstallingRosetta)
 
-                        glassButton("Switch to Remote Engine", isPrimary: false) {
+                        glassButton(coordinator.tr("Switch to Remote Engine", "Chuyển sang Engine từ xa"), isPrimary: false) {
                             coordinator.openRemoteEngineSettings()
                         }
                     }
@@ -190,7 +235,7 @@ struct StateOverlaysView: View {
 
             if !quickChannels.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("QUICK PLAY")
+                    Text(coordinator.tr("QUICK PLAY", "PHÁT NHANH"))
                         .font(.system(size: 9.5, weight: .bold))
                         .tracking(0.6)
                         .foregroundStyle(.white.opacity(0.5))
@@ -228,10 +273,10 @@ struct StateOverlaysView: View {
             }
 
             HStack(spacing: 8) {
-                glassButton("Paste & Play (⌘V)", isPrimary: true) {
+                glassButton(coordinator.tr("Paste & Play (⌘V)", "Dán & Phát (⌘V)"), isPrimary: true) {
                     coordinator.pasteAndPlayFromClipboard()
                 }
-                glassButton("Quick Switcher (⌘K)", isPrimary: false) {
+                glassButton(coordinator.tr("Quick Switcher (⌘K)", "Chuyển nhanh (⌘K)"), isPrimary: false) {
                     coordinator.isPalettePresented = true
                 }
             }
@@ -247,12 +292,12 @@ struct StateOverlaysView: View {
                 Circle()
                     .fill(Color.red)
                     .frame(width: 8, height: 8)
-                Text(coordinator.errorTitle.isEmpty ? "Stream Error" : coordinator.errorTitle)
+                Text(coordinator.errorTitle.isEmpty ? coordinator.tr("Stream Error", "Lỗi luồng") : coordinator.errorTitle)
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.white)
                 Spacer()
                 if let stats = coordinator.currentStats {
-                    Text("\(stats.peers) peers")
+                    Text(coordinator.l10n.peers(stats.peers))
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -282,7 +327,7 @@ struct StateOverlaysView: View {
             .clipShape(RoundedRectangle(cornerRadius: 6))
 
             if !coordinator.bootLogTail.isEmpty {
-                DisclosureGroup("VM Serial Log", isExpanded: $isLogExpanded) {
+                DisclosureGroup(coordinator.tr("VM Serial Log", "Nhật ký máy ảo"), isExpanded: $isLogExpanded) {
                     ScrollView {
                         Text(coordinator.bootLogTail)
                             .font(.system(size: 10, design: .monospaced))
@@ -302,35 +347,37 @@ struct StateOverlaysView: View {
             HStack(spacing: 8) {
                 if coordinator.errorIsRosettaMissing || coordinator.isRosettaMissing {
                     glassButton(
-                        coordinator.isInstallingRosetta ? "Installing…" : "Install Rosetta",
+                        coordinator.isInstallingRosetta
+                            ? coordinator.tr("Installing…", "Đang cài đặt…")
+                            : coordinator.tr("Install Rosetta", "Cài đặt Rosetta"),
                         isPrimary: true
                     ) {
                         coordinator.installRosetta()
                     }
                     .disabled(coordinator.isInstallingRosetta)
 
-                    glassButton("Switch to Remote Engine", isPrimary: false) {
+                    glassButton(coordinator.tr("Switch to Remote Engine", "Chuyển sang Engine từ xa"), isPrimary: false) {
                         coordinator.openRemoteEngineSettings()
                     }
                 } else {
                     if coordinator.hasActiveSession {
-                        glassButton("Open in VLC", isPrimary: false) {
+                        glassButton(coordinator.tr("Open in VLC", "Mở bằng VLC"), isPrimary: false) {
                             coordinator.openActiveStreamInVLC()
                         }
                     }
 
-                    glassButton("Restart Engine VM", isPrimary: false) {
+                    glassButton(coordinator.tr("Restart Engine VM", "Khởi động lại máy ảo"), isPrimary: false) {
                         coordinator.restartEngine(retryStreamAfter: true)
                     }
 
-                    glassButton("Retry Stream", isPrimary: true) {
+                    glassButton(coordinator.tr("Retry Stream", "Thử lại luồng"), isPrimary: true) {
                         coordinator.retryCurrentStream()
                     }
                 }
 
                 Spacer(minLength: 4)
 
-                glassButton("Dismiss", isPrimary: false) {
+                glassButton(coordinator.tr("Dismiss", "Đóng"), isPrimary: false) {
                     coordinator.cancelCurrentStream()
                 }
             }

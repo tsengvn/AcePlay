@@ -25,12 +25,22 @@ final class PlayerWindow: NSWindow {
     }
 }
 
+private struct WeakAppDelegateBox: @unchecked Sendable {
+    weak var value: AppDelegate?
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     private var coordinator: PlayerCoordinator?
     private var playerWindow: PlayerWindow?
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
+    private weak var statusHeadlineItem: NSMenuItem?
+    private weak var statusDetailItem: NSMenuItem?
+    private var isStatusMenuOpen: Bool = false
+    private var lastSymbolName: String?
+    private var lastObservedLanguage: AppLanguage?
+    private var observationGeneration: UInt64 = 0
     private var wakeObserver: NSObjectProtocol?
 
     private var pendingOpenURLs: [URL] = []
@@ -41,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationDidFinishLaunching(_ notification: Notification) {
         let coordinator = PlayerCoordinator()
         self.coordinator = coordinator
+        self.lastObservedLanguage = coordinator.settings.appLanguage
 
         configureMainMenu()
         configurePlayerWindow(coordinator: coordinator)
@@ -194,29 +205,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             symbolName = "play.tv"
         }
 
-        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "AcePlay") {
+        if symbolName != lastSymbolName,
+           let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "AcePlay")
+        {
             image.isTemplate = true
             button.image = image
-            button.imagePosition = .imageLeading
+            lastSymbolName = symbolName
         }
 
-        button.title = " \(coordinator.engineBadgeText)"
-        button.toolTip = coordinator.engineStateLabel
+        button.imagePosition = .imageOnly
+        button.title = ""
+        button.toolTip = coordinator.menuStatusHeadline
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === statusMenu, let coordinator else { return }
+        isStatusMenuOpen = true
+        statusHeadlineItem?.title = coordinator.menuStatusHeadline
+        statusDetailItem?.title = coordinator.menuEndpointDetail
+        startObservingCoordinator()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === statusMenu else { return }
+        isStatusMenuOpen = false
+        statusHeadlineItem = nil
+        statusDetailItem = nil
+        startObservingCoordinator()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === statusMenu, let coordinator else { return }
+        let t = coordinator.l10n
         menu.removeAllItems()
 
-        // Engine status header
-        let statusHeader = NSMenuItem(title: coordinator.engineStateLabel, action: nil, keyEquivalent: "")
-        statusHeader.isEnabled = false
-        menu.addItem(statusHeader)
+        let headlineItem = NSMenuItem(title: coordinator.menuStatusHeadline, action: nil, keyEquivalent: "")
+        headlineItem.isEnabled = false
+        menu.addItem(headlineItem)
+        statusHeadlineItem = headlineItem
+
+        let detailItem = NSMenuItem(title: coordinator.menuEndpointDetail, action: nil, keyEquivalent: "")
+        detailItem.isEnabled = false
+        menu.addItem(detailItem)
+        statusDetailItem = detailItem
+
         menu.addItem(.separator())
 
-        // Quick Play from Clipboard (⌘V)
         let pasteItem = NSMenuItem(
-            title: "Quick Play from Clipboard",
+            title: t("Quick Play from Clipboard", "Phát nhanh từ Bộ nhớ tạm"),
             action: #selector(actionQuickPlayClipboard),
             keyEquivalent: "v"
         )
@@ -224,11 +260,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         pasteItem.target = self
         menu.addItem(pasteItem)
 
-        // Favorites submenu
-        let favItem = NSMenuItem(title: "Favorites", action: nil, keyEquivalent: "")
-        let favMenu = NSMenu(title: "Favorites")
+        let favTitle = t("Favorites", "Yêu thích")
+        let favItem = NSMenuItem(title: favTitle, action: nil, keyEquivalent: "")
+        let favMenu = NSMenu(title: favTitle)
         if coordinator.favorites.isEmpty {
-            let empty = NSMenuItem(title: "(No Favorites)", action: nil, keyEquivalent: "")
+            let empty = NSMenuItem(title: t("(No Favorites)", "(Chưa có mục yêu thích)"), action: nil, keyEquivalent: "")
             empty.isEnabled = false
             favMenu.addItem(empty)
         } else {
@@ -246,11 +282,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         favItem.submenu = favMenu
         menu.addItem(favItem)
 
-        // Recents submenu
-        let recItem = NSMenuItem(title: "Recents", action: nil, keyEquivalent: "")
-        let recMenu = NSMenu(title: "Recents")
+        let recTitle = t("Recents", "Gần đây")
+        let recItem = NSMenuItem(title: recTitle, action: nil, keyEquivalent: "")
+        let recMenu = NSMenu(title: recTitle)
         if coordinator.recents.isEmpty {
-            let empty = NSMenuItem(title: "(No Recents)", action: nil, keyEquivalent: "")
+            let empty = NSMenuItem(title: t("(No Recents)", "(Chưa có kênh gần đây)"), action: nil, keyEquivalent: "")
             empty.isEnabled = false
             recMenu.addItem(empty)
         } else {
@@ -270,9 +306,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         menu.addItem(.separator())
 
-        // Open Quick Switcher (⌘K)
         let switcherItem = NSMenuItem(
-            title: "Open Quick Switcher",
+            title: t("Open Quick Switcher", "Mở Chuyển nhanh"),
             action: #selector(actionToggleQuickSwitcher),
             keyEquivalent: "k"
         )
@@ -280,28 +315,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         switcherItem.target = self
         menu.addItem(switcherItem)
 
-        // Show / Hide Player Window
         let isVisible = playerWindow?.isVisible == true
         let windowToggleItem = NSMenuItem(
-            title: isVisible ? "Hide Player Window" : "Show Player Window",
+            title: isVisible
+                ? t("Hide Player Window", "Ẩn cửa sổ phát")
+                : t("Show Player Window", "Hiện cửa sổ phát"),
             action: #selector(actionTogglePlayerWindow),
             keyEquivalent: ""
         )
         windowToggleItem.target = self
         menu.addItem(windowToggleItem)
 
-        // Restart Engine VM
         let restartItem = NSMenuItem(
-            title: "Restart Engine VM",
+            title: t("Restart Engine VM", "Khởi động lại máy ảo Engine"),
             action: #selector(actionRestartEngine),
             keyEquivalent: ""
         )
         restartItem.target = self
         menu.addItem(restartItem)
 
-        // Settings (⌘,)
         let settingsItem = NSMenuItem(
-            title: "Settings…",
+            title: t("Settings…", "Cài đặt…"),
             action: #selector(actionOpenSettings),
             keyEquivalent: ","
         )
@@ -311,9 +345,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         menu.addItem(.separator())
 
-        // Quit AcePlay (⌘Q)
         let quitItem = NSMenuItem(
-            title: "Quit AcePlay",
+            title: t("Quit AcePlay", "Thoát AcePlay"),
             action: #selector(NSApplication.terminate(_:)),
             keyEquivalent: "q"
         )
@@ -324,84 +357,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     // MARK: - Main Application Menu
 
     private func configureMainMenu() {
+        let t = L10n(coordinator?.settings.appLanguage ?? .english)
         let mainMenu = NSMenu()
 
         // App menu
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "AcePlay")
-        appMenu.addItem(withTitle: "About AcePlay", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: t("About AcePlay", "Giới thiệu AcePlay"), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
 
-        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(actionOpenSettings), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(title: t("Settings…", "Cài đặt…"), action: #selector(actionOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
         appMenu.addItem(settingsItem)
         appMenu.addItem(.separator())
 
-        appMenu.addItem(withTitle: "Hide AcePlay", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: t("Hide AcePlay", "Ẩn AcePlay"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(withTitle: t("Hide Others", "Ẩn ứng dụng khác"), action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
-        appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: t("Show All", "Hiện tất cả"), action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit AcePlay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: t("Quit AcePlay", "Thoát AcePlay"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
         // File menu
         let fileMenuItem = NSMenuItem()
-        let fileMenu = NSMenu(title: "File")
+        let fileMenu = NSMenu(title: t("File", "Tệp"))
 
-        let quickSwitcher = NSMenuItem(title: "Quick Switcher…", action: #selector(actionToggleQuickSwitcher), keyEquivalent: "k")
+        let quickSwitcher = NSMenuItem(title: t("Quick Switcher…", "Chuyển nhanh…"), action: #selector(actionToggleQuickSwitcher), keyEquivalent: "k")
         quickSwitcher.target = self
         fileMenu.addItem(quickSwitcher)
 
-        let openFile = NSMenuItem(title: "Open .acelive File…", action: #selector(actionOpenFilePanel), keyEquivalent: "o")
+        let openFile = NSMenuItem(title: t("Open .acelive File…", "Mở tệp .acelive…"), action: #selector(actionOpenFilePanel), keyEquivalent: "o")
         openFile.target = self
         fileMenu.addItem(openFile)
 
         fileMenu.addItem(.separator())
-        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileMenu.addItem(withTitle: t("Close Window", "Đóng cửa sổ"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
         // Edit menu (routes ⌘V via responder chain: TextField gets text paste, PlayerWindow gets Paste & Play)
         let editMenuItem = NSMenuItem()
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        let editMenu = NSMenu(title: t("Edit", "Sửa"))
+        editMenu.addItem(withTitle: t("Undo", "Hoàn tác"), action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: t("Redo", "Làm lại"), action: Selector(("redo:")), keyEquivalent: "Z")
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(withTitle: t("Cut", "Cắt"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: t("Copy", "Sao chép"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: t("Paste", "Dán"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: t("Select All", "Chọn tất cả"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
         // Playback menu
         let playbackMenuItem = NSMenuItem()
-        let playbackMenu = NSMenu(title: "Playback")
+        let playbackMenu = NSMenu(title: t("Playback", "Phát lại"))
 
-        let playPause = NSMenuItem(title: "Play / Pause", action: #selector(actionTogglePlayPause), keyEquivalent: "p")
+        let playPause = NSMenuItem(title: t("Play / Pause", "Phát / Tạm dừng"), action: #selector(actionTogglePlayPause), keyEquivalent: "p")
         playPause.keyEquivalentModifierMask = [.command]
         playPause.target = self
         playbackMenu.addItem(playPause)
 
-        let seekBack = NSMenuItem(title: "Jump Back 10 Seconds", action: #selector(actionSeekBack10s), keyEquivalent: "[")
+        let seekBack = NSMenuItem(title: t("Jump Back 10 Seconds", "Lùi lại 10 giây"), action: #selector(actionSeekBack10s), keyEquivalent: "[")
         seekBack.keyEquivalentModifierMask = [.command]
         seekBack.target = self
         playbackMenu.addItem(seekBack)
 
-        let floatItem = NSMenuItem(title: "Float on Top", action: #selector(actionToggleFloatOnTop), keyEquivalent: "t")
+        let floatItem = NSMenuItem(title: t("Float on Top", "Luôn ở trên cùng"), action: #selector(actionToggleFloatOnTop), keyEquivalent: "t")
         floatItem.keyEquivalentModifierMask = [.command]
         floatItem.target = self
         playbackMenu.addItem(floatItem)
 
-        let vlcItem = NSMenuItem(title: "Open Active Stream in VLC", action: #selector(actionOpenInVLC), keyEquivalent: "v")
+        let vlcItem = NSMenuItem(title: t("Open Active Stream in VLC", "Mở luồng đang phát bằng VLC"), action: #selector(actionOpenInVLC), keyEquivalent: "v")
         vlcItem.keyEquivalentModifierMask = [.command, .shift]
         vlcItem.target = self
         playbackMenu.addItem(vlcItem)
 
         playbackMenu.addItem(.separator())
-        let fullscreen = NSMenuItem(title: "Toggle Fullscreen", action: #selector(actionToggleFullscreen), keyEquivalent: "f")
+        let fullscreen = NSMenuItem(title: t("Toggle Fullscreen", "Bật/tắt toàn màn hình"), action: #selector(actionToggleFullscreen), keyEquivalent: "f")
         fullscreen.keyEquivalentModifierMask = [.command, .control]
         fullscreen.target = self
         playbackMenu.addItem(fullscreen)
@@ -411,8 +445,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         // Engine menu
         let engineMenuItem = NSMenuItem()
-        let engineMenu = NSMenu(title: "Engine")
-        let restart = NSMenuItem(title: "Restart Engine VM", action: #selector(actionRestartEngine), keyEquivalent: "r")
+        let engineMenu = NSMenu(title: t("Engine", "Engine"))
+        let restart = NSMenuItem(title: t("Restart Engine VM", "Khởi động lại máy ảo Engine"), action: #selector(actionRestartEngine), keyEquivalent: "r")
         restart.keyEquivalentModifierMask = [.command, .shift]
         restart.target = self
         engineMenu.addItem(restart)
@@ -426,22 +460,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func startObservingCoordinator() {
         guard let coordinator else { return }
+        observationGeneration &+= 1
+        let gen = observationGeneration
+        let shouldObserveStats = isStatusMenuOpen
 
         withObservationTracking {
-            _ = coordinator.engineBadgeText
             _ = coordinator.engineState
-            _ = coordinator.engineStateLabel
             _ = coordinator.isEngineDNSDegraded
             _ = coordinator.isAirPlayActive
             _ = coordinator.isFloatOnTop
-        } onChange: { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, let coordinator = self.coordinator else { return }
-                self.updateStatusItemAppearance()
-                self.playerWindow?.level = coordinator.isFloatOnTop ? .floating : .normal
-                self.startObservingCoordinator()
+            _ = coordinator.settings.appLanguage
+            _ = coordinator.settings.engineMode
+            _ = coordinator.hasActiveSession
+            _ = coordinator.isUploadShapingFailed
+            if shouldObserveStats {
+                _ = coordinator.currentStats
             }
+        } onChange: { [weak self] in
+            let box = WeakAppDelegateBox(value: self)
+            // Dispatch on CFRunLoopCommonModes so open statusMenu items update live during menu tracking.
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                MainActor.assumeIsolated {
+                    box.value?.handleCoordinatorObservationChange(generation: gen)
+                }
+            }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
         }
+    }
+
+    private func handleCoordinatorObservationChange(generation: UInt64) {
+        guard observationGeneration == generation, let coordinator else { return }
+        updateStatusItemAppearance()
+        if isStatusMenuOpen {
+            statusHeadlineItem?.title = coordinator.menuStatusHeadline
+            statusDetailItem?.title = coordinator.menuEndpointDetail
+        }
+        playerWindow?.level = coordinator.isFloatOnTop ? .floating : .normal
+        if lastObservedLanguage != coordinator.settings.appLanguage {
+            lastObservedLanguage = coordinator.settings.appLanguage
+            configureMainMenu()
+        }
+        startObservingCoordinator()
     }
 
     // MARK: - Sleep / Wake Observer (E11)
@@ -510,7 +569,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [UTType(filenameExtension: "acelive") ?? .data]
-        panel.title = "Open Ace Stream Transport File"
+        panel.title = coordinator?.tr("Open Ace Stream Transport File", "Mở tệp Ace Stream") ?? "Open Ace Stream Transport File"
 
         if panel.runModal() == .OK, let url = panel.url {
             showPlayerWindow()

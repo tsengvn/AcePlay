@@ -5,7 +5,10 @@ struct QuickSwitcherView: View {
     @Bindable var coordinator: PlayerCoordinator
 
     @State private var query: String = ""
+    @State private var customTitle: String = ""
     @State private var selectedIndex: Int = 0
+    @State private var editingChannelID: UUID?
+    @State private var editingTitleDraft: String = ""
     @FocusState private var isInputFocused: Bool
 
     private var trimmedQuery: String {
@@ -65,12 +68,17 @@ struct QuickSwitcherView: View {
         }
         .onAppear {
             selectedIndex = 0
+            customTitle = ""
+            editingChannelID = nil
             DispatchQueue.main.async {
                 isInputFocused = true
             }
         }
         .onChange(of: query) { _, _ in
             selectedIndex = 0
+            if directPlayableSource == nil {
+                customTitle = ""
+            }
         }
         .onChange(of: allFilteredChannels.count) { _, newCount in
             if newCount == 0 {
@@ -80,17 +88,21 @@ struct QuickSwitcherView: View {
             }
         }
         .onKeyPress(.upArrow) {
-            guard !allFilteredChannels.isEmpty else { return .ignored }
+            guard editingChannelID == nil, !allFilteredChannels.isEmpty else { return .ignored }
             selectedIndex = max(0, selectedIndex - 1)
             return .handled
         }
         .onKeyPress(.downArrow) {
-            guard !allFilteredChannels.isEmpty else { return .ignored }
+            guard editingChannelID == nil, !allFilteredChannels.isEmpty else { return .ignored }
             selectedIndex = min(allFilteredChannels.count - 1, selectedIndex + 1)
             return .handled
         }
+        .onKeyPress(.escape) {
+            handleEscape()
+            return .handled
+        }
         .onExitCommand {
-            coordinator.isPalettePresented = false
+            handleEscape()
         }
     }
 
@@ -101,7 +113,10 @@ struct QuickSwitcherView: View {
                 .foregroundStyle(.white.opacity(0.65))
 
             TextField(
-                "Paste acestream:// link, infohash, magnet, or filter channels…",
+                coordinator.tr(
+                    "Paste acestream:// link, infohash, magnet, or filter channels…",
+                    "Dán liên kết acestream://, infohash, magnet hoặc lọc kênh…"
+                ),
                 text: $query
             )
             .textFieldStyle(.plain)
@@ -116,7 +131,7 @@ struct QuickSwitcherView: View {
                 Button {
                     submitQuery()
                 } label: {
-                    Text("↵ Play")
+                    Text(coordinator.tr("↵ Play", "↵ Phát"))
                         .font(.system(size: 11, weight: .semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
@@ -128,7 +143,7 @@ struct QuickSwitcherView: View {
             }
 
             Button {
-                coordinator.isPalettePresented = false
+                handleEscape()
             } label: {
                 Text("ESC")
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
@@ -148,47 +163,69 @@ struct QuickSwitcherView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 if directPlayableSource != nil {
-                    Button {
-                        coordinator.play(rawInput: trimmedQuery)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "play.circle.fill")
-                                .foregroundStyle(Color.blue)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Play Stream Input")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                Text(trimmedQuery)
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(.white.opacity(0.65))
-                                    .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button {
+                            playDirectInput()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "play.circle.fill")
+                                    .foregroundStyle(Color.blue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(coordinator.tr("Play Stream Input", "Phát luồng đã nhập"))
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                    Text(trimmedQuery)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.white.opacity(0.65))
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Text("↵")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.6))
                             }
-                            Spacer()
-                            Text("↵")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.6))
+                            .contentShape(Rectangle())
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 7)
-                        .background(Color.blue.opacity(0.22))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7)
-                                .stroke(Color.blue.opacity(0.45), lineWidth: 1)
+                        .buttonStyle(.plain)
+
+                        TextField(
+                            coordinator.tr("Custom stream name (optional)", "Tên kênh tuỳ chọn (không bắt buộc)"),
+                            text: $customTitle
                         )
-                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.32))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5)
+                                .stroke(Color.white.opacity(0.16), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                        .onSubmit {
+                            playDirectInput()
+                        }
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 7)
+                    .background(Color.blue.opacity(0.22))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .stroke(Color.blue.opacity(0.45), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
                 }
 
                 if !filteredFavorites.isEmpty {
-                    sectionHeader("Favorites")
+                    sectionHeader(coordinator.tr("Favorites", "Yêu thích"))
                     ForEach(filteredFavorites) { channel in
                         channelRow(channel)
                     }
                 }
 
                 if !filteredRecents.isEmpty {
-                    sectionHeader("Recents")
+                    sectionHeader(coordinator.tr("Recents", "Gần đây"))
                     ForEach(filteredRecents) { channel in
                         channelRow(channel)
                     }
@@ -196,10 +233,17 @@ struct QuickSwitcherView: View {
 
                 if filteredFavorites.isEmpty && filteredRecents.isEmpty && directPlayableSource == nil {
                     VStack(spacing: 6) {
-                        Text(trimmedQuery.isEmpty ? "No saved channels yet" : "No matching channels")
+                        Text(
+                            trimmedQuery.isEmpty
+                                ? coordinator.tr("No saved channels yet", "Chưa có kênh đã lưu")
+                                : coordinator.tr("No matching channels", "Không tìm thấy kênh phù hợp")
+                        )
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.white.opacity(0.75))
-                        Text("Paste an acestream:// content ID, infohash:…, magnet link, or drop an .acelive file.")
+                        Text(coordinator.tr(
+                            "Paste an acestream:// content ID, infohash:…, magnet link, or drop an .acelive file.",
+                            "Dán mã acestream://, infohash:…, liên kết magnet hoặc kéo thả tệp .acelive."
+                        ))
                             .font(.system(size: 11))
                             .foregroundStyle(.white.opacity(0.5))
                             .multilineTextAlignment(.center)
@@ -227,7 +271,7 @@ struct QuickSwitcherView: View {
                 coordinator.isPalettePresented = false
                 coordinator.isSettingsPresented = true
             } label: {
-                Text("↑↓ Navigate · ↵ Play · ⌘, Settings")
+                Text(coordinator.tr("↑↓ Navigate · ↵ Play · ⌘, Settings", "↑↓ Di chuyển · ↵ Phát · ⌘, Cài đặt"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(Color(red: 152 / 255, green: 160 / 255, blue: 179 / 255))
             }
@@ -251,34 +295,57 @@ struct QuickSwitcherView: View {
     }
 
     private func channelRow(_ channel: ChannelRecord) -> some View {
-        let isActive = channel.rawInput == coordinator.activeSourceString && coordinator.uiMode == .playing
-        let isHighlighted = directPlayableSource == nil && channel.id == selectedChannelID
-        return HStack(spacing: 8) {
-            Button {
-                coordinator.play(channel: channel)
-            } label: {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(isActive ? Color.green : Color.gray.opacity(0.6))
-                        .frame(width: 7, height: 7)
+        let isActive = channel.source.canonicalKey == coordinator.activeCanonicalKey && coordinator.uiMode == .playing
+        let isHighlighted = directPlayableSource == nil && editingChannelID == nil && channel.id == selectedChannelID
+        let isEditing = editingChannelID == channel.id
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(channel.title)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
+        return HStack(spacing: 6) {
+            if isEditing {
+                InlineTitleEditor(
+                    text: $editingTitleDraft,
+                    placeholder: coordinator.tr("Channel name", "Tên kênh"),
+                    onCommit: { commitChannelRename(channel) },
+                    onCancel: { cancelChannelRename() }
+                )
+            } else {
+                Button {
+                    coordinator.play(channel: channel)
+                } label: {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(isActive ? Color.green : Color.gray.opacity(0.6))
+                            .frame(width: 7, height: 7)
 
-                        Text(shortSourceLabel(channel.source))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.5))
-                            .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(channel.title)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+
+                            Text(shortSourceLabel(channel.source))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.5))
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 6)
                     }
-
-                    Spacer(minLength: 6)
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+
+                Button {
+                    editingChannelID = channel.id
+                    editingTitleDraft = channel.title
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color.white.opacity(0.5))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help(coordinator.tr("Rename channel", "Đổi tên kênh"))
             }
-            .buttonStyle(.plain)
 
             Button {
                 coordinator.toggleFavorite(channel: channel)
@@ -289,7 +356,11 @@ struct QuickSwitcherView: View {
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.plain)
-            .help(channel.isFavorite ? "Remove from Favorites" : "Add to Favorites")
+            .help(
+                channel.isFavorite
+                    ? coordinator.tr("Remove from Favorites", "Bỏ khỏi Yêu thích")
+                    : coordinator.tr("Add to Favorites", "Thêm vào Yêu thích")
+            )
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
@@ -310,6 +381,34 @@ struct QuickSwitcherView: View {
         .clipShape(RoundedRectangle(cornerRadius: 7))
     }
 
+    private func handleEscape() {
+        if editingChannelID != nil {
+            cancelChannelRename()
+        } else {
+            coordinator.isPalettePresented = false
+        }
+    }
+
+    private func commitChannelRename(_ channel: ChannelRecord) {
+        coordinator.renameChannel(id: channel.id, newTitle: editingTitleDraft)
+        editingChannelID = nil
+        DispatchQueue.main.async {
+            isInputFocused = true
+        }
+    }
+
+    private func cancelChannelRename() {
+        editingChannelID = nil
+        DispatchQueue.main.async {
+            isInputFocused = true
+        }
+    }
+
+    private func playDirectInput() {
+        let preferred = customTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        coordinator.play(rawInput: trimmedQuery, preferredTitle: preferred.isEmpty ? nil : preferred)
+    }
+
     private func filterChannels(_ channels: [ChannelRecord]) -> [ChannelRecord] {
         guard !trimmedQuery.isEmpty else { return channels }
         let q = trimmedQuery.lowercased()
@@ -320,7 +419,7 @@ struct QuickSwitcherView: View {
 
     private func submitQuery() {
         if directPlayableSource != nil {
-            coordinator.play(rawInput: trimmedQuery)
+            playDirectInput()
             return
         }
         if allFilteredChannels.indices.contains(selectedIndex) {
@@ -328,7 +427,7 @@ struct QuickSwitcherView: View {
             return
         }
         if !trimmedQuery.isEmpty {
-            coordinator.play(rawInput: trimmedQuery)
+            playDirectInput()
         }
     }
 
