@@ -140,7 +140,7 @@ struct SettingsView: View {
                         .frame(width: 205)
                     }
 
-                    Text("Bundled VM only. Small TCP ACK/control packets stay unthrottled (~2–3% of download rate). Low-seed swarms may buffer more when capped. Changing restarts the engine when idle, or applies on next VM restart while playing.")
+                    Text("Bundled VM only. Small TCP ACK/control packets stay unthrottled (~2–3% of download rate). Low-seed swarms may buffer more when capped. Changing restarts the engine when idle, or applies on next VM restart or next channel start while playing.")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.white.opacity(0.6))
                         .fixedSize(horizontal: false, vertical: true)
@@ -164,7 +164,7 @@ struct SettingsView: View {
                             coordinator.restartEngine(retryStreamAfter: coordinator.uiMode == .playing || coordinator.uiMode == .booting)
                         }
                         if coordinator.pendingUploadCapRestart {
-                            Text("Applies on next VM restart")
+                            Text("Applies on next VM restart or next channel start")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(.orange)
                         }

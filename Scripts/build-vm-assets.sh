@@ -953,8 +953,8 @@ if [ "$CAP" -gt 0 ]; then
        && $TC filter add dev eth0 parent 1: protocol all prio 1 basic match 'meta(pkt_len lt 129)' flowid 1:10
     then
         echo "SHAPING ok cap=${{CAP}}kbps"
-        echo "SHAPING stats tx=$(cat /sys/class/net/eth0/statistics/tx_bytes) $($TC -s class show dev eth0 classid 1:20 | tr '\\n' ' ')"
-        ( while :; do sleep 60; echo "SHAPING stats tx=$(cat /sys/class/net/eth0/statistics/tx_bytes) $($TC -s class show dev eth0 classid 1:20 | tr '\\n' ' ')"; done ) &
+        echo "SHAPING stats tx=$(cat /sys/class/net/eth0/statistics/tx_bytes) $($TC -s class show dev eth0 classid 1:20 | tr '\\n' ' ') $($TC -s qdisc show dev eth0 parent 1:20 | tr '\\n' ' ')"
+        ( while :; do sleep 60; echo "SHAPING stats tx=$(cat /sys/class/net/eth0/statistics/tx_bytes) $($TC -s class show dev eth0 classid 1:20 | tr '\\n' ' ') $($TC -s qdisc show dev eth0 parent 1:20 | tr '\\n' ' ')"; done ) &
     else
         $TC qdisc del dev eth0 root 2>/dev/null || true
         echo "SHAPING fail cap=${{CAP}}kbps"
@@ -994,7 +994,7 @@ while :; do
     END_TS=$(date +%s)
     ELAPSED=$((END_TS - START_TS))
     if [ -n "$ENGINE_UPLOAD_ARGS" ] && [ "$ELAPSED" -ge 0 ] && [ "$ELAPSED" -lt 10 ]; then
-        echo "WARN upload-limit flag rejected rc=$rc; tc-only"
+        echo "WARN engine exited in ${{ELAPSED}}s rc=$rc; dropping --upload-limit (tc-only)"
         ENGINE_UPLOAD_ARGS=""
     fi
     echo "[init] acestreamengine exited code=$rc, respawning in 1s"

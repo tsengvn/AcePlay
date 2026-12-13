@@ -47,9 +47,15 @@ struct BundledVMEngineProviderTests {
         #expect(buffer.shapingFailed() == false)
     }
 
-    @Test("SerialLogBuffer detects SHAPING fail only on complete lines")
+    @Test("SerialLogBuffer detects SHAPING fail only on complete anchored lines")
     func serialLogBufferDetectsShapingFail() {
         let buffer = SerialLogBuffer()
+
+        // Mid-line mentions must NOT trigger shaping status (anchored via hasPrefix after trim)
+        buffer.append(Data("foo SHAPING fail cap=16kbps\n".utf8))
+        buffer.append(Data("[engine] WARN: SHAPING ok cap=16kbps\n".utf8))
+        #expect(buffer.shapingStatus() == nil)
+        #expect(buffer.shapingFailed() == false)
 
         // Incomplete line without trailing newline must not trigger yet
         buffer.append(Data("SHAPING fail cap=64kbps".utf8))

@@ -78,8 +78,8 @@ internal final class SerialLogBuffer: @unchecked Sendable {
             let value = String(line[range.upperBound...]).split(separator: " ").first.map(String.init) ?? "unknown"
             detectedReadyDNS = value
         }
-        if let range = line.range(of: "SHAPING ") {
-            let token = line[range.upperBound...].split(separator: " ").first
+        if line.hasPrefix("SHAPING ") {
+            let token = line.dropFirst("SHAPING ".count).split(separator: " ").first
             if token == "ok" {
                 detectedShapingStatus = .ok
             } else if token == "fail" {

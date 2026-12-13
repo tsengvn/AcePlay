@@ -513,9 +513,6 @@ public final class PlayerCoordinator {
         let oldClient = engineClient
         activeSession = nil
         hasActiveSession = false
-        activeUploadCap = nil
-        isUploadShapingFailed = false
-        pendingUploadCapRestart = false
         currentStats = nil
 
         if let oldSession, let oldClient {
@@ -557,9 +554,6 @@ public final class PlayerCoordinator {
         let oldClient = engineClient
         activeSession = nil
         hasActiveSession = false
-        activeUploadCap = nil
-        isUploadShapingFailed = false
-        pendingUploadCapRestart = false
         currentStats = nil
         isCurrentStreamLive = true
 
@@ -746,6 +740,7 @@ public final class PlayerCoordinator {
                 engineState = .stopped
                 engineClient = nil
                 engineBaseURL = nil
+                // Force the next ensureEngineRunning to stop the dead provider before rebooting.
                 activeUploadCap = nil
                 isEngineDNSDegraded = false
                 isUploadShapingFailed = false
@@ -857,13 +852,13 @@ public final class PlayerCoordinator {
             return (client, url)
         }
 
-        // Stop any previous provider if engine mode or upload cap changed (P1-2, P1-4: bump engineEpoch)
+        // Stop any previous provider if engine mode or upload cap changed (P1-1, P1-2, P1-4: clear state before await)
         if let oldProvider = engineProvider,
            activeEngineMode != settings.engineMode || activeUploadCap != settings.uploadCap {
             engineEpoch &+= 1
+            let stopEpoch = engineEpoch
             engineBootTask?.cancel()
             engineBootTask = nil
-            await oldProvider.stop()
             engineProvider = nil
             engineClient = nil
             engineBaseURL = nil
@@ -872,6 +867,12 @@ public final class PlayerCoordinator {
             isEngineDNSDegraded = false
             isUploadShapingFailed = false
             pendingUploadCapRestart = false
+            engineState = .booting
+            await oldProvider.stop()
+            try Task.checkCancellation()
+            guard stopEpoch == engineEpoch else {
+                throw CancellationError()
+            }
         }
 
         let mode = settings.engineMode
@@ -889,6 +890,7 @@ public final class PlayerCoordinator {
             isRosettaMissing = false
         }
 
+        engineEpoch &+= 1
         let epoch = engineEpoch
         let provider = makeProvider(for: mode, uploadCap: uploadCap)
         engineProvider = provider
@@ -1028,9 +1030,6 @@ public final class PlayerCoordinator {
 
         activeSession = nil
         hasActiveSession = false
-        activeUploadCap = nil
-        isUploadShapingFailed = false
-        pendingUploadCapRestart = false
         currentStats = nil
         engineClient = nil
         engineBaseURL = nil
