@@ -48,6 +48,7 @@ mkdir -p "${MACOS_DIR}" "${VM_DEST_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/AcePlayApp"
 chmod +x "${MACOS_DIR}/AcePlayApp"
 cp "${REPO_ROOT}/Packaging/Info.plist" "${CONTENTS_DIR}/Info.plist"
+cp "${REPO_ROOT}/Packaging/AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
 
 if [[ "${SKIP_VM_ASSETS}" == "false" ]]; then
     VM_SRC_DIR="${REPO_ROOT}/build/vm-assets"

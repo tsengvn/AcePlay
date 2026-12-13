@@ -8,6 +8,8 @@
     <string>AcePlay</string>
     <key>CFBundleExecutable</key>
     <string>AcePlayApp</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.aceplay.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
